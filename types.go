@@ -36,6 +36,7 @@ type ServerType struct {
 	ID              string           `json:"id"`
 	Name            string           `json:"name"`
 	Icon            string           `json:"icon,omitempty"`
+	IconFile        string           `json:"iconFile,omitempty"`
 	Capabilities    Capabilities     `json:"capabilities"`
 	Configuration   Schema           `json:"configuration"`
 	PortAllocations []PortAllocation `json:"portAllocations"`
@@ -71,6 +72,7 @@ type Capabilities struct {
 	Backups bool               `json:"backups"`
 	Players bool               `json:"players"`
 	Addons  bool               `json:"addons"`
+	Tunnels bool               `json:"tunnels,omitempty"`
 	Metrics []MetricDescriptor `json:"metrics,omitempty"`
 }
 type Schema struct {
@@ -160,10 +162,6 @@ type ServerContext struct {
 	Directory           string           `json:"directory"`
 	RuntimesPath        string           `json:"runtimesPath,omitempty"`
 	Version             string           `json:"version,omitempty"`
-	Loader              string           `json:"loader,omitempty"`
-	JavaVersion         int              `json:"javaVersion,omitempty"`
-	RAM                 int              `json:"ram,omitempty"`
-	CustomArgs          string           `json:"customArgs,omitempty"`
 	Port                int              `json:"port,omitempty"`
 	Configuration       map[string]any   `json:"configuration"`
 	PluginConfiguration map[string]any   `json:"pluginConfiguration,omitempty"`
@@ -196,7 +194,34 @@ type BackupPolicy struct {
 const (
 	MethodPrepareOnlineBackup  = "backup.prepare_online"
 	MethodFinalizeOnlineBackup = "backup.finalize_online"
+	MethodTunnelDescribe       = "tunnel.describe"
+	MethodTunnelSync           = "tunnel.sync"
 )
+
+// TunnelDescriptor describes how an external tunnel provider should forward
+// traffic to a server instance.
+type TunnelDescriptor struct {
+	Supported     bool              `json:"supported"`
+	Protocol      string            `json:"protocol,omitempty"`
+	LocalIP       string            `json:"localIp,omitempty"`
+	LocalPort     int               `json:"localPort,omitempty"`
+	ProviderHints map[string]string `json:"providerHints,omitempty"`
+}
+
+// TunnelSyncRequest notifies a plugin when an external tunnel is attached,
+// updated, or detached so the plugin can reconcile its own server files.
+type TunnelSyncRequest struct {
+	ServerContext
+	Provider      string `json:"provider"`
+	Active        bool   `json:"active"`
+	PublicAddress string `json:"publicAddress,omitempty"`
+	LocalPort     int    `json:"localPort,omitempty"`
+}
+
+// TunnelSyncResult reports whether the plugin handled a tunnel sync event.
+type TunnelSyncResult struct {
+	Handled bool `json:"handled"`
+}
 
 // OnlineBackupHookResult describes optional quiesce/resume console commands
 // returned by a game plugin for online (hot) backups.
