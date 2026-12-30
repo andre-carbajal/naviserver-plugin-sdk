@@ -372,6 +372,16 @@ func TestManifestRejectsPrivateResourcesAndUndeclaredOperations(t *testing.T) {
 	if ValidateManifest(m) == nil {
 		t.Fatal("duplicate operation accepted")
 	}
+	m = base
+	m.UI = append([]UIContribution{}, base.UI...)
+	m.UI[0].Titles = map[string]string{"en": "Players", "es": "Jugadores"}
+	if err := ValidateManifest(m); err != nil {
+		t.Fatalf("valid localized titles rejected: %v", err)
+	}
+	m.UI[0].Titles = map[string]string{"es": ""}
+	if ValidateManifest(m) == nil {
+		t.Fatal("empty localized title accepted")
+	}
 }
 
 func TestManifestAcceptsPluginConfigurationSchemaAndRejectsNonObject(t *testing.T) {

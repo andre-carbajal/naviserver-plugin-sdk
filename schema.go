@@ -356,6 +356,11 @@ func validateUIContributions(m Manifest, typesByID map[string]ServerType, bindin
 		if !identifier.MatchString(ui.ID) || ui.Title == "" || contributions[ui.ID] {
 			return fmt.Errorf("invalid/duplicate contribution")
 		}
+		for locale, label := range ui.Titles {
+			if strings.TrimSpace(locale) == "" || strings.TrimSpace(label) == "" {
+				return fmt.Errorf("invalid contribution localized title")
+			}
+		}
 		contributions[ui.ID] = true
 		if err := validateUIContribution(ui, m.EntryPoint, typesByID, bindings, operations, creationTypes); err != nil {
 			return err

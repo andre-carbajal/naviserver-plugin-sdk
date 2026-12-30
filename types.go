@@ -95,14 +95,15 @@ type OperationDescriptor struct {
 	Permission string `json:"permission"`
 }
 type UIContribution struct {
-	Resources            []string `json:"resources,omitempty"`
-	Operations           []string `json:"operations,omitempty"`
-	RequiresCapabilities []string `json:"requiresCapabilities,omitempty"`
-	ID                   string   `json:"id"`
-	Title                string   `json:"title"`
-	Scope                string   `json:"scope"`
-	Path                 string   `json:"path"`
-	TypeID               string   `json:"typeId,omitempty"`
+	Resources            []string          `json:"resources,omitempty"`
+	Operations           []string          `json:"operations,omitempty"`
+	RequiresCapabilities []string          `json:"requiresCapabilities,omitempty"`
+	Titles               map[string]string `json:"titles,omitempty"`
+	ID                   string            `json:"id"`
+	Title                string            `json:"title"`
+	Scope                string            `json:"scope"`
+	Path                 string            `json:"path"`
+	TypeID               string            `json:"typeId,omitempty"`
 }
 type Endpoint struct {
 	PortEnd  int    `json:"portEnd,omitempty"`
