@@ -5,8 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -35,13 +39,21 @@ func TestHasAllConsents(t *testing.T) {
 
 func TestConfigHelpersAndSchemaDefaults(t *testing.T) {
 	cfg := map[string]any{
-		"s":     "hello",
-		"i":     float64(42),
-		"istr":  "99",
-		"b":     true,
-		"bstr":  "true",
-		"f":     3.5,
-		"empty": "",
+		"s":      "hello",
+		"i":      float64(42),
+		"i32":    int32(17),
+		"u32":    uint32(23),
+		"u64big": uint64(math.MaxUint64),
+		"f32":    float32(2.0),
+		"jnum":   json.Number("77"),
+		"jfloat": json.Number("77.5"),
+		"nonint": 3.5,
+		"istr":   "99",
+		"b":      true,
+		"bstr":   "true",
+		"f":      3.5,
+		"empty":  "",
+		"nan":    math.NaN(),
 	}
 	if got := ConfigString(cfg, "s", "def"); got != "hello" {
 		t.Fatalf("ConfigString got %q", got)
@@ -52,17 +64,50 @@ func TestConfigHelpersAndSchemaDefaults(t *testing.T) {
 	if got := ConfigInt(cfg, "i", 0); got != 42 {
 		t.Fatalf("ConfigInt got %d", got)
 	}
+	if got := ConfigInt(cfg, "i32", 0); got != 17 {
+		t.Fatalf("ConfigInt int32 got %d", got)
+	}
+	if got := ConfigInt(cfg, "u32", 0); got != 23 {
+		t.Fatalf("ConfigInt uint32 got %d", got)
+	}
+	if got := ConfigInt(cfg, "u64big", -1); got != -1 {
+		t.Fatalf("ConfigInt overflowing uint64 should return default, got %d", got)
+	}
+	if got := ConfigInt(cfg, "f32", 0); got != 2 {
+		t.Fatalf("ConfigInt float32 got %d", got)
+	}
+	if got := ConfigInt(cfg, "jnum", 0); got != 77 {
+		t.Fatalf("ConfigInt json.Number got %d", got)
+	}
+	if got := ConfigInt(cfg, "jfloat", -1); got != -1 {
+		t.Fatalf("ConfigInt non-integer json.Number should return default, got %d", got)
+	}
+	if got := ConfigInt(cfg, "nonint", -1); got != -1 {
+		t.Fatalf("ConfigInt non-integer float should return default, got %d", got)
+	}
 	if got := ConfigInt(cfg, "istr", 0); got != 99 {
 		t.Fatalf("ConfigInt str got %d", got)
 	}
-	if got := ConfigBool(cfg, "b", false); !got {
+	if !ConfigBool(cfg, "b", false) {
 		t.Fatal("ConfigBool expected true")
 	}
-	if got := ConfigBool(cfg, "bstr", false); !got {
+	if !ConfigBool(cfg, "bstr", false) {
 		t.Fatal("ConfigBool str expected true")
 	}
 	if got := ConfigFloat(cfg, "f", 0); got != 3.5 {
 		t.Fatalf("ConfigFloat got %v", got)
+	}
+	if got := ConfigFloat(cfg, "jfloat", 0); got != 77.5 {
+		t.Fatalf("ConfigFloat json.Number got %v", got)
+	}
+	if got := ConfigFloat(cfg, "f32", 0); got != 2.0 {
+		t.Fatalf("ConfigFloat float32 got %v", got)
+	}
+	if got := ConfigFloat(cfg, "u32", 0); got != 23 {
+		t.Fatalf("ConfigFloat uint32 got %v", got)
+	}
+	if got := ConfigFloat(cfg, "nan", 1.5); got != 1.5 {
+		t.Fatalf("ConfigFloat NaN should return default, got %v", got)
 	}
 
 	schema := Schema{
@@ -196,5 +241,114 @@ func TestRunCLIWithIOAndWriteEmbeddedFS(t *testing.T) {
 	htmlBytes, err := os.ReadFile(filepath.Join(uiDir, "create.html"))
 	if err != nil || !strings.Contains(string(htmlBytes), "NaviCreateBridge") {
 		t.Fatalf("expected create.html with NaviCreateBridge: %v", err)
+	}
+
+	var calledAssetsDir string
+	opts.WriteAssets = func(dir string) error {
+		calledAssetsDir = dir
+		return nil
+	}
+	if err := RunCLIWithIO(context.Background(), []string{"--write-assets", filepath.Join(tmp, "out-assets")}, strings.NewReader(""), &stdout, opts); err != nil || calledAssetsDir == "" {
+		t.Fatalf("--write-assets failed: dir=%q err=%v", calledAssetsDir, err)
+	}
+
+	for _, badArgs := range [][]string{
+		{"--manifest", "extra"},
+		{"--write-ui"},
+		{"--write-ui", uiDir, "extra"},
+		{"--write-assets"},
+		{"--write-assets", uiDir, "extra"},
+		{"--unknown"},
+	} {
+		if err := RunCLIWithIO(context.Background(), badArgs, strings.NewReader(""), &stdout, opts); err == nil {
+			t.Fatalf("expected error for invalid args %v", badArgs)
+		}
+	}
+
+	for _, unsafePath := range []string{"../escape.html", "/abs.html", `sub\file.html`, "C:bad.html", "./dot.html"} {
+		badOpts := CLIOptions{UIFiles: map[string][]byte{unsafePath: []byte("x")}}
+		if err := RunCLIWithIO(context.Background(), []string{"--write-ui", filepath.Join(tmp, "unsafe-ui")}, strings.NewReader(""), &stdout, badOpts); err == nil {
+			t.Fatalf("accepted unsafe UIFiles key %q", unsafePath)
+		}
+	}
+}
+
+func TestEntryPointPrepareRestoreAndReportServerProgress(t *testing.T) {
+	want := "my-plugin"
+	if runtime.GOOS == "windows" {
+		want += ".exe"
+	}
+	if got := EntryPoint("my-plugin"); got != want {
+		t.Fatalf("EntryPoint = %q, want %q", got, want)
+	}
+
+	invoked := false
+	_, err := PrepareRestore(RestoreContext{ServerContext: ServerContext{Status: "RUNNING"}}, func(RestoreContext) (ProvisionResult, error) {
+		invoked = true
+		return ProvisionResult{}, nil
+	})
+	if err == nil || invoked {
+		t.Fatalf("PrepareRestore should reject running server without invoking callback (err=%v invoked=%v)", err, invoked)
+	}
+
+	res, err := PrepareRestore(RestoreContext{ServerContext: ServerContext{Status: "STOPPED"}}, func(r RestoreContext) (ProvisionResult, error) {
+		return ProvisionResult{Version: "1.2.3"}, nil
+	})
+	if err != nil || res.Version != "1.2.3" {
+		t.Fatalf("PrepareRestore failed for STOPPED server: %+v %v", res, err)
+	}
+
+	var reported []Progress
+	ctx := context.WithValue(context.Background(), progressKey{}, func(p Progress) error {
+		reported = append(reported, p)
+		return nil
+	})
+	ReportServerProgress(ctx, ServerContext{}, 10, "ignored")
+	if len(reported) != 0 {
+		t.Fatalf("expected no progress when OperationID is empty, got %+v", reported)
+	}
+	ReportServerProgress(ctx, ServerContext{OperationID: "op-1"}, 50, "halfway")
+	if len(reported) != 1 || reported[0].OperationID != "op-1" || reported[0].Percent != 50 || reported[0].Message != "halfway" {
+		t.Fatalf("unexpected progress report: %+v", reported)
+	}
+}
+
+func TestSwapDirectoryRollbackAndExtractZipEdgeCases(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "target")
+	if err := os.MkdirAll(target, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SwapDirectory(target, filepath.Join(tmp, "missing-staged")); err == nil {
+		t.Fatal("expected SwapDirectory error when staged dir is missing")
+	}
+	data, err := os.ReadFile(filepath.Join(target, "keep.txt"))
+	if err != nil || string(data) != "original" {
+		t.Fatalf("SwapDirectory rollback did not restore target: %q %v", data, err)
+	}
+
+	for _, badName := range []string{`sub\evil.txt`, "C:evil.txt", "/abs.txt"} {
+		badZip := filepath.Join(tmp, "bad-"+filepath.Base(strings.ReplaceAll(badName, `\`, "_"))+".zip")
+		createZip(t, badZip, map[string]string{badName: "x"})
+		if err := ExtractZip(context.Background(), badZip, filepath.Join(tmp, "extract-bad"), ExtractZipOptions{}); err == nil {
+			t.Fatalf("ExtractZip accepted unsafe entry %q", badName)
+		}
+	}
+
+	manyZip := filepath.Join(tmp, "many.zip")
+	createZip(t, manyZip, map[string]string{"a.txt": "a", "b.txt": "b"})
+	if err := ExtractZip(context.Background(), manyZip, filepath.Join(tmp, "extract-many"), ExtractZipOptions{MaxFiles: 1}); err == nil {
+		t.Fatal("expected error when exceeding MaxFiles")
+	}
+
+	pr, pw := io.Pipe()
+	_ = pw.Close()
+	if err := RunCLIWithIO(context.Background(), nil, pr, io.Discard, CLIOptions{
+		Handle: func(context.Context, string, json.RawMessage) (any, error) { return nil, nil },
+	}); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("RunCLIWithIO RPC server failed: %v", err)
 	}
 }

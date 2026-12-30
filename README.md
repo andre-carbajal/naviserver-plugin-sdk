@@ -167,7 +167,7 @@ NaviServer injects its native theme stylesheet into every plugin screen before
 the packaged HTML and CSS. The current color tokens are `--primary`,
 `--primary-hover`, `--bg-dark`, `--bg-sidebar`, `--bg-card`, `--text-main`,
 `--text-muted`, `--border-color` and `--danger-color` from
-[`web/src/theme.css`](../web/src/theme.css). Low-specificity defaults cover page
+[`web/src/theme.css`](https://github.com/andre-carbajal/NaviServer/blob/main/web/src/theme.css). Low-specificity defaults cover page
 and form styling, states and focus; plugin CSS may override those visual
 defaults. This is styling only: the iframe remains opaque and its CSP,
 sandbox and bridge permissions do not change. The Java form uses the injected

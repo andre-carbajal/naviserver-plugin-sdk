@@ -2,6 +2,7 @@ package pluginsdk
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -13,12 +14,35 @@ func TestCreationContributionManifest(t *testing.T) {
 	for _, mutate := range []func(*Manifest){func(m *Manifest) { m.UI[0].TypeID = "" }, func(m *Manifest) { m.Operations[0].Permission = "console" }, func(m *Manifest) {
 		m.UI = append(m.UI, UIContribution{ID: "second", Title: "Second", Scope: "create", TypeID: "game", Path: "other.html"})
 	}} {
-		copy := m
-		copy.UI = append([]UIContribution(nil), m.UI...)
-		copy.Operations = append([]OperationDescriptor(nil), m.Operations...)
-		mutate(&copy)
-		if ValidateManifest(copy) == nil {
+		cloned := m
+		cloned.UI = append([]UIContribution(nil), m.UI...)
+		cloned.Operations = append([]OperationDescriptor(nil), m.Operations...)
+		mutate(&cloned)
+		if ValidateManifest(cloned) == nil {
 			t.Fatal("invalid creation declaration accepted")
+		}
+	}
+}
+
+func TestRenderCreateHTMLEscapesClosingTagsAndBridgeSafety(t *testing.T) {
+	rendered := string(RenderCreateHTML(CreatePageSpec{
+		Title:    "<Create>",
+		ExtraCSS: "body{} </STYLE><script>alert(1)</script>",
+		BodyHTML: "<form></form>",
+		ScriptJS: "const s = '</SCRIPT><img onerror=alert(1)>';",
+	}))
+	if !strings.Contains(rendered, "&lt;Create&gt;") {
+		t.Fatalf("title not escaped: %s", rendered)
+	}
+	if strings.Contains(strings.ToLower(rendered), "</style><script>alert(1)") {
+		t.Fatalf("closing style tag not escaped: %s", rendered)
+	}
+	if strings.Contains(strings.ToLower(rendered), "'</script>") {
+		t.Fatalf("closing script tag not escaped: %s", rendered)
+	}
+	for _, snippet := range []string{"if(!channel)return Promise.reject", "clearTimeout", "data?.type"} {
+		if !strings.Contains(rendered, snippet) {
+			t.Fatalf("expected CreateBridgeJS to contain %q", snippet)
 		}
 	}
 }

@@ -4,7 +4,6 @@ package pluginsdk
 import (
 	"encoding/json"
 	"net"
-	"strings"
 )
 
 const ProtocolMajor = 1
@@ -141,7 +140,7 @@ func endpointHostsOverlap(left, right string) bool {
 	if leftIP == nil || rightIP == nil {
 		// Hostnames may resolve to the same address; be safe when the core
 		// cannot prove that two non-literal bindings are disjoint.
-		return leftIP == nil || rightIP == nil || strings.EqualFold(left, right)
+		return true
 	}
 	leftV4, rightV4 := leftIP.To4(), rightIP.To4()
 	if leftV4 != nil && rightV4 != nil {

@@ -68,3 +68,44 @@ func TestParseMissingFileReturnsEmpty(t *testing.T) {
 		t.Fatal("expected empty file")
 	}
 }
+
+func TestSetLongLineAndPreservePermissions(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "server.properties")
+	longVal := strings.Repeat("x", 128*1024)
+	if err := os.WriteFile(path, []byte("motd="+longVal+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := ParseFile(path)
+	if err != nil {
+		t.Fatalf("ParseFile failed for >64KiB line: %v", err)
+	}
+	if got, ok := f.Get("motd"); !ok || got != longVal {
+		t.Fatalf("unexpected motd length=%d ok=%v", len(got), ok)
+	}
+
+	f.Set("motd", "updated")
+	f.Set("difficulty", "normal")
+	if err := f.WriteAtomic(path); err != nil {
+		t.Fatalf("WriteAtomic failed: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o640 {
+		t.Fatalf("expected preserved permissions 0640, got %#o", perm)
+	}
+	reloaded, err := ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Get("motd"); !ok || got != "updated" {
+		t.Fatalf("Set did not update motd: %q %v", got, ok)
+	}
+	if got, ok := reloaded.Get("difficulty"); !ok || got != "normal" {
+		t.Fatalf("Set did not append difficulty: %q %v", got, ok)
+	}
+}

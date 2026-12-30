@@ -72,42 +72,53 @@ func compareVersions(a, b string) (int, error) {
 			return cmp, nil
 		}
 	}
-	if am[4] == bm[4] {
-		return 0, nil
+	return comparePrerelease(am[4], bm[4]), nil
+}
+
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
 	}
-	if am[4] == "" {
-		return 1, nil
+	if a == "" {
+		return 1
 	}
-	if bm[4] == "" {
-		return -1, nil
+	if b == "" {
+		return -1
 	}
-	as, bs := strings.Split(am[4], "."), strings.Split(bm[4], ".")
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < len(as) && i < len(bs); i++ {
 		if as[i] == bs[i] {
 			continue
 		}
-		an, bn := numericIdentifier(as[i]), numericIdentifier(bs[i])
-		if an && bn {
-			return compareNumericIdentifiers(as[i], bs[i]), nil
-		}
-		if an {
-			return -1, nil
-		}
-		if bn {
-			return 1, nil
-		}
-		if as[i] < bs[i] {
-			return -1, nil
-		}
-		return 1, nil
+		return comparePrereleasePart(as[i], bs[i])
 	}
 	if len(as) < len(bs) {
-		return -1, nil
+		return -1
 	}
-	if len(as) > len(bs) {
-		return 1, nil
+	return 1
+}
+
+func comparePrereleasePart(a, b string) int {
+	an, bn := numericIdentifier(a), numericIdentifier(b)
+	if an && bn {
+		return compareNumericIdentifiers(a, b)
 	}
-	return 0, nil
+	if an {
+		return -1
+	}
+	if bn || a > b {
+		return 1
+	}
+	return -1
+}
+
+func parseVersionComparator(term string) (string, string) {
+	for _, prefix := range []string{">=", "<=", ">", "<", "="} {
+		if after, ok := strings.CutPrefix(term, prefix); ok {
+			return prefix, after
+		}
+	}
+	return "=", term
 }
 
 // VersionMatches accepts exact, wildcard and whitespace-separated comparators (AND), with || alternatives.
@@ -116,47 +127,44 @@ func VersionMatches(version, constraint string) bool {
 		return false
 	}
 	for alt := range strings.SplitSeq(constraint, "||") {
-		valid := true
-		fields := strings.Fields(strings.TrimSpace(alt))
-		if len(fields) == 0 {
-			continue
-		}
-		for _, term := range fields {
-			if term == "*" {
-				continue
-			}
-			op := "="
-			target := term
-			for _, prefix := range []string{">=", "<=", ">", "<", "="} {
-				if strings.HasPrefix(term, prefix) {
-					op = prefix
-					target = strings.TrimPrefix(term, prefix)
-					break
-				}
-			}
-			cmp, err := compareVersions(version, target)
-			if err != nil {
-				valid = false
-				break
-			}
-			ok := cmp == 0
-			switch op {
-			case ">=":
-				ok = cmp >= 0
-			case "<=":
-				ok = cmp <= 0
-			case ">":
-				ok = cmp > 0
-			case "<":
-				ok = cmp < 0
-			}
-			valid = valid && ok
-		}
-		if valid {
+		if alternativeMatches(version, alt) {
 			return true
 		}
 	}
 	return false
+}
+
+func alternativeMatches(version, alt string) bool {
+	fields := strings.Fields(strings.TrimSpace(alt))
+	for _, term := range fields {
+		if !comparatorMatches(version, term) {
+			return false
+		}
+	}
+	return true
+}
+
+func comparatorMatches(version, term string) bool {
+	if term == "*" {
+		return true
+	}
+	op, target := parseVersionComparator(term)
+	cmp, err := compareVersions(version, target)
+	if err != nil {
+		return false
+	}
+	switch op {
+	case ">=":
+		return cmp >= 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case "<":
+		return cmp < 0
+	default:
+		return cmp == 0
+	}
 }
 
 // ValidateVersionConstraint accepts the same bounded comparator grammar as VersionMatches.
@@ -173,13 +181,7 @@ func ValidateVersionConstraint(constraint string) error {
 			if term == "*" {
 				continue
 			}
-			target := term
-			for _, prefix := range []string{">=", "<=", ">", "<", "="} {
-				if after, ok := strings.CutPrefix(term, prefix); ok {
-					target = after
-					break
-				}
-			}
+			_, target := parseVersionComparator(term)
 			if parseSemver(target) == nil {
 				return fmt.Errorf("invalid version constraint")
 			}
@@ -187,6 +189,7 @@ func ValidateVersionConstraint(constraint string) error {
 	}
 	return nil
 }
+
 func SupportsPlatform(m Manifest, os, arch string) bool {
 	for _, p := range m.Platforms {
 		if p.OS == os && p.Arch == arch {
@@ -195,24 +198,47 @@ func SupportsPlatform(m Manifest, os, arch string) bool {
 	}
 	return false
 }
+
 func ValidateManifest(m Manifest) error {
+	if err := validateManifestHeader(m); err != nil {
+		return err
+	}
+	typesByID, err := validateServerTypes(m)
+	if err != nil {
+		return err
+	}
+	bindings, err := validateProviderBindings(m.ProviderBindings)
+	if err != nil {
+		return err
+	}
+	operations, err := validateOperations(m.Operations)
+	if err != nil {
+		return err
+	}
+	return validateUIContributions(m, typesByID, bindings, operations)
+}
+
+func validateManifestHeader(m Manifest) error {
 	if m.SchemaVersion != SchemaVersion || m.ProtocolMajor != ProtocolMajor {
 		return fmt.Errorf("unsupported manifest/protocol version")
 	}
 	if !identifier.MatchString(m.ID) || m.Name == "" || parseSemver(m.Version) == nil {
 		return fmt.Errorf("invalid plugin identity/version")
 	}
-	if m.NaviServerRange == "" {
-		return fmt.Errorf("missing daemon compatibility range")
+	if err := ValidateVersionConstraint(m.NaviServerRange); err != nil {
+		return fmt.Errorf("invalid daemon compatibility range: %w", err)
 	}
-	if m.EntryPoint == "" || path.IsAbs(m.EntryPoint) || strings.Contains(m.EntryPoint, "\\") || strings.Contains(m.EntryPoint, ":") || path.Clean(m.EntryPoint) == ".." || strings.HasPrefix(path.Clean(m.EntryPoint), "../") {
+	if !safeRelativePath(m.EntryPoint) {
 		return fmt.Errorf("invalid entrypoint")
 	}
 	if m.Icon != "" && (!safeIconPath(m.Icon) || m.Icon == m.EntryPoint) {
 		return fmt.Errorf("invalid manifest icon path")
 	}
-	if len(m.Platforms) == 0 || (len(m.Types) == 0 && len(m.ProviderBindings) == 0) {
-		return fmt.Errorf("missing platforms or server types/provider bindings")
+	if err := validatePlatforms(m.Platforms); err != nil {
+		return err
+	}
+	if len(m.Types) == 0 && len(m.ProviderBindings) == 0 {
+		return fmt.Errorf("missing server types or provider bindings")
 	}
 	if m.PluginConfiguration != nil {
 		if m.PluginConfiguration.Type != "object" {
@@ -222,124 +248,199 @@ func ValidateManifest(m Manifest) error {
 			return fmt.Errorf("plugin configuration: %w", err)
 		}
 	}
-	seen := map[string]bool{}
-	for _, t := range m.Types {
-		if !identifier.MatchString(t.ID) || t.Name == "" || seen[t.ID] {
-			return fmt.Errorf("invalid/duplicate server type")
-		}
-		if t.Icon != "" && (!safeIconPath(t.Icon) || t.Icon == m.EntryPoint) {
-			return fmt.Errorf("invalid server type icon path")
-		}
-		seen[t.ID] = true
-		if err := ValidateSchema(t.Configuration); err != nil {
-			return fmt.Errorf("type %s: %w", t.ID, err)
-		}
-		if err := ValidatePortAllocations(t); err != nil {
-			return fmt.Errorf("type %s: %w", t.ID, err)
-		}
-		if err := ValidateMetricDescriptors(t.Capabilities.Metrics); err != nil {
-			return fmt.Errorf("type %s: %w", t.ID, err)
+	return nil
+}
+
+func validatePlatforms(platforms []Platform) error {
+	if len(platforms) == 0 {
+		return fmt.Errorf("missing platforms")
+	}
+	for _, p := range platforms {
+		if !identifier.MatchString(p.OS) || !identifier.MatchString(p.Arch) {
+			return fmt.Errorf("invalid platform os/arch")
 		}
 	}
-	bindings := map[string]TypeBinding{}
-	for _, binding := range m.ProviderBindings {
-		if !strings.HasPrefix(binding.TypeID, "recipe.") || !identifier.MatchString(binding.TypeID) || len(binding.TypeID) <= len("recipe.") || ValidateVersionConstraint(binding.RecipeVersionRange) != nil || binding.Capabilities.Console || binding.Capabilities.Files || binding.Capabilities.Backups {
-			return fmt.Errorf("invalid recipe provider binding")
+	return nil
+}
+
+func validateServerTypes(m Manifest) (map[string]ServerType, error) {
+	typesByID := make(map[string]ServerType, len(m.Types))
+	for _, t := range m.Types {
+		if !identifier.MatchString(t.ID) || t.Name == "" {
+			return nil, fmt.Errorf("invalid server type")
+		}
+		if _, dup := typesByID[t.ID]; dup {
+			return nil, fmt.Errorf("duplicate server type")
+		}
+		if t.Icon != "" && (!safeIconPath(t.Icon) || t.Icon == m.EntryPoint) {
+			return nil, fmt.Errorf("invalid server type icon path")
+		}
+		typesByID[t.ID] = t
+		if err := ValidateSchema(t.Configuration); err != nil {
+			return nil, fmt.Errorf("type %s: %w", t.ID, err)
+		}
+		if err := ValidatePortAllocations(t); err != nil {
+			return nil, fmt.Errorf("type %s: %w", t.ID, err)
+		}
+		if err := ValidateMetricDescriptors(t.Capabilities.Metrics); err != nil {
+			return nil, fmt.Errorf("type %s: %w", t.ID, err)
+		}
+	}
+	return typesByID, nil
+}
+
+func validateProviderBindings(providerBindings []TypeBinding) (map[string]TypeBinding, error) {
+	bindings := make(map[string]TypeBinding, len(providerBindings))
+	for _, binding := range providerBindings {
+		if err := validateProviderBinding(binding); err != nil {
+			return nil, err
 		}
 		if _, duplicate := bindings[binding.TypeID]; duplicate {
-			return fmt.Errorf("duplicate recipe provider binding")
-		}
-		if err := ValidateMetricDescriptors(binding.Capabilities.Metrics); err != nil {
-			return err
+			return nil, fmt.Errorf("duplicate recipe provider binding")
 		}
 		bindings[binding.TypeID] = binding
 	}
+	return bindings, nil
+}
 
-	operations := map[string]OperationDescriptor{}
-	for _, op := range m.Operations {
+func validateProviderBinding(binding TypeBinding) error {
+	if !strings.HasPrefix(binding.TypeID, "recipe.") || !identifier.MatchString(binding.TypeID) || len(binding.TypeID) <= len("recipe.") {
+		return fmt.Errorf("invalid recipe provider binding")
+	}
+	if ValidateVersionConstraint(binding.RecipeVersionRange) != nil {
+		return fmt.Errorf("invalid recipe provider binding")
+	}
+	if binding.Capabilities.Console || binding.Capabilities.Files || binding.Capabilities.Backups {
+		return fmt.Errorf("invalid recipe provider binding")
+	}
+	return ValidateMetricDescriptors(binding.Capabilities.Metrics)
+}
+
+func validateOperations(ops []OperationDescriptor) (map[string]OperationDescriptor, error) {
+	operations := make(map[string]OperationDescriptor, len(ops))
+	for _, op := range ops {
 		if !identifier.MatchString(op.Method) {
-			return fmt.Errorf("invalid operation method")
+			return nil, fmt.Errorf("invalid operation method")
 		}
 		if _, duplicate := operations[op.Method]; duplicate {
-			return fmt.Errorf("duplicate operation method")
+			return nil, fmt.Errorf("duplicate operation method")
 		}
-		if op.Scope == "global" || op.Scope == "create" {
-			if op.Permission != "admin" {
-				return fmt.Errorf("global operations require admin permission")
-			}
-		} else if op.Scope == "server" {
-			if op.Permission != "console" && op.Permission != "power" {
-				return fmt.Errorf("invalid server operation permission")
-			}
-		} else {
-			return fmt.Errorf("invalid operation scope")
+		if err := validateOperationPermission(op); err != nil {
+			return nil, err
 		}
 		operations[op.Method] = op
 	}
-	contributions := map[string]bool{}
+	return operations, nil
+}
+
+func validateOperationPermission(op OperationDescriptor) error {
+	switch op.Scope {
+	case "global", "create":
+		if op.Permission != "admin" {
+			return fmt.Errorf("global operations require admin permission")
+		}
+	case "server":
+		if op.Permission != "console" && op.Permission != "power" {
+			return fmt.Errorf("invalid server operation permission")
+		}
+	default:
+		return fmt.Errorf("invalid operation scope")
+	}
+	return nil
+}
+
+func validateUIContributions(m Manifest, typesByID map[string]ServerType, bindings map[string]TypeBinding, operations map[string]OperationDescriptor) error {
+	contributions := make(map[string]bool, len(m.UI))
 	creationTypes := map[string]bool{}
 	for _, ui := range m.UI {
 		if !identifier.MatchString(ui.ID) || ui.Title == "" || contributions[ui.ID] {
 			return fmt.Errorf("invalid/duplicate contribution")
 		}
 		contributions[ui.ID] = true
-		if ui.Scope != "global" && ui.Scope != "server" && ui.Scope != "create" {
-			return fmt.Errorf("invalid contribution scope")
+		if err := validateUIContribution(ui, m.EntryPoint, typesByID, bindings, operations, creationTypes); err != nil {
+			return err
 		}
-		if ui.TypeID != "" {
-			binding, bound := bindings[ui.TypeID]
-			if (ui.Scope != "server" && ui.Scope != "create") || (!seen[ui.TypeID] && !bound) {
-				return fmt.Errorf("unknown contribution server type")
-			}
-			var capabilities Capabilities
-			if bound {
-				capabilities = binding.Capabilities
-			} else {
-				for _, serverType := range m.Types {
-					if serverType.ID == ui.TypeID {
-						capabilities = serverType.Capabilities
-						break
-					}
-				}
-			}
-			required := map[string]bool{}
-			for _, capability := range ui.RequiresCapabilities {
-				if required[capability] || !SupportsCapability(capabilities, capability) {
-					return fmt.Errorf("invalid or unavailable UI capability requirement")
-				}
-				required[capability] = true
-			}
-		} else if len(ui.RequiresCapabilities) != 0 {
-			return fmt.Errorf("capability-bound contribution requires a server type")
-		}
-		if ui.Scope == "create" && ui.TypeID == "" {
+	}
+	return nil
+}
+
+func validateUIContribution(ui UIContribution, entryPoint string, typesByID map[string]ServerType, bindings map[string]TypeBinding, operations map[string]OperationDescriptor, creationTypes map[string]bool) error {
+	if ui.Scope != "global" && ui.Scope != "server" && ui.Scope != "create" {
+		return fmt.Errorf("invalid contribution scope")
+	}
+	if err := validateUIServerTypeAndCapabilities(ui, typesByID, bindings); err != nil {
+		return err
+	}
+	if ui.Scope == "create" {
+		if ui.TypeID == "" {
 			return fmt.Errorf("creation contribution requires server type")
 		}
-		if ui.Scope == "create" {
-			if creationTypes[ui.TypeID] {
-				return fmt.Errorf("duplicate creation contribution for server type")
-			}
-			creationTypes[ui.TypeID] = true
+		if creationTypes[ui.TypeID] {
+			return fmt.Errorf("duplicate creation contribution for server type")
 		}
-		resources := append([]string{ui.Path}, ui.Resources...)
-		for _, resource := range resources {
-			if !safeRelativePath(resource) || resource == m.EntryPoint || resource == "manifest.json" {
-				return fmt.Errorf("invalid/private UI resource")
-			}
-			for part := range strings.SplitSeq(resource, "/") {
-				if strings.HasPrefix(part, ".") {
-					return fmt.Errorf("private UI resource forbidden")
-				}
-			}
+		creationTypes[ui.TypeID] = true
+	}
+	if err := validateUIResources(ui, entryPoint); err != nil {
+		return err
+	}
+	return validateUIOperations(ui, operations)
+}
+
+func validateUIServerTypeAndCapabilities(ui UIContribution, typesByID map[string]ServerType, bindings map[string]TypeBinding) error {
+	if ui.TypeID == "" {
+		if len(ui.RequiresCapabilities) != 0 {
+			return fmt.Errorf("capability-bound contribution requires a server type")
 		}
-		listed := map[string]bool{}
-		for _, method := range ui.Operations {
-			op, ok := operations[method]
-			if !ok || op.Scope != ui.Scope || listed[method] {
-				return fmt.Errorf("undeclared/duplicate/mismatched contribution operation")
-			}
-			listed[method] = true
+		return nil
+	}
+	if ui.Scope != "server" && ui.Scope != "create" {
+		return fmt.Errorf("unknown contribution server type")
+	}
+	capabilities, ok := resolveContributionCapabilities(ui.TypeID, typesByID, bindings)
+	if !ok {
+		return fmt.Errorf("unknown contribution server type")
+	}
+	required := map[string]bool{}
+	for _, capability := range ui.RequiresCapabilities {
+		if required[capability] || !SupportsCapability(capabilities, capability) {
+			return fmt.Errorf("invalid or unavailable UI capability requirement")
 		}
+		required[capability] = true
+	}
+	return nil
+}
+
+func resolveContributionCapabilities(typeID string, typesByID map[string]ServerType, bindings map[string]TypeBinding) (Capabilities, bool) {
+	if binding, ok := bindings[typeID]; ok {
+		return binding.Capabilities, true
+	}
+	if serverType, ok := typesByID[typeID]; ok {
+		return serverType.Capabilities, true
+	}
+	return Capabilities{}, false
+}
+
+func validateUIResources(ui UIContribution, entryPoint string) error {
+	resources := append([]string{ui.Path}, ui.Resources...)
+	for _, resource := range resources {
+		if !safeRelativePath(resource) || resource == entryPoint || resource == "manifest.json" {
+			return fmt.Errorf("invalid/private UI resource")
+		}
+		if hasDotPathSegment(resource) {
+			return fmt.Errorf("private UI resource forbidden")
+		}
+	}
+	return nil
+}
+
+func validateUIOperations(ui UIContribution, operations map[string]OperationDescriptor) error {
+	listed := map[string]bool{}
+	for _, method := range ui.Operations {
+		op, ok := operations[method]
+		if !ok || op.Scope != ui.Scope || listed[method] {
+			return fmt.Errorf("undeclared/duplicate/mismatched contribution operation")
+		}
+		listed[method] = true
 	}
 	return nil
 }
@@ -352,59 +453,100 @@ func ValidatePortAllocations(t ServerType) error {
 	mappedKeys := map[string]bool{}
 	allocationsByConfigKey := map[string][]PortAllocation{}
 	controlKeys := map[string]bool{}
+
 	for _, allocation := range t.PortAllocations {
-		if !identifier.MatchString(allocation.Name) || seen[allocation.Name] || (allocation.Protocol != "tcp" && allocation.Protocol != "udp") {
-			return fmt.Errorf("invalid or duplicate port allocation")
-		}
-		seen[allocation.Name] = true
-		dynamic := allocation.ConfigKey != ""
-		if dynamic == (allocation.Port != 0) || (!dynamic && (allocation.Count != 0 || allocation.CountConfigKey != "")) {
-			return fmt.Errorf("port allocation must map one config key or one fixed port")
-		}
-		if !dynamic {
-			if allocation.Port < 1 || allocation.Port > 65535 {
-				return fmt.Errorf("fixed endpoint port must be 1..65535")
-			}
-		} else {
-			property, ok := t.Configuration.Properties[allocation.ConfigKey]
-			if !ok || (property.Type != "integer" && property.Type != "string") {
-				return fmt.Errorf("port allocation config key must be a declared integer or string")
-			}
-			if property.Secret || len(property.Enum) != 0 {
-				return fmt.Errorf("port allocation config key must be a non-secret, non-enum property")
-			}
-			mappedKeys[allocation.ConfigKey] = true
-			allocationsByConfigKey[allocation.ConfigKey] = append(allocationsByConfigKey[allocation.ConfigKey], allocation)
-			if allocation.CountConfigKey != "" {
-				countProperty, ok := t.Configuration.Properties[allocation.CountConfigKey]
-				if allocation.Count != 0 || !ok || countProperty.Type != "integer" || countProperty.Secret || allocation.CountConfigKey == allocation.ConfigKey {
-					return fmt.Errorf("port allocation count key must be a declared integer")
-				}
-				controlKeys[allocation.CountConfigKey] = true
-			} else if allocation.Count < 0 || allocation.Count > 65535 {
-				return fmt.Errorf("port allocation count must be 1..65535")
-			}
-			if property.Type == "integer" && (allocation.Count > 1 || allocation.CountConfigKey != "") {
-				return fmt.Errorf("integer port config keys can only allocate one port")
-			}
-		}
-		if allocation.Host != "" && allocation.HostConfigKey != "" {
-			return fmt.Errorf("port allocation cannot specify both host and host config key")
-		}
-		if allocation.HostConfigKey != "" {
-			if hostProperty, ok := t.Configuration.Properties[allocation.HostConfigKey]; !ok || hostProperty.Type != "string" || hostProperty.Secret || allocation.HostConfigKey == allocation.ConfigKey {
-				return fmt.Errorf("port allocation host key must be a declared string")
-			}
-			controlKeys[allocation.HostConfigKey] = true
-		}
-		for key, value := range allocation.When {
-			property, ok := t.Configuration.Properties[key]
-			if !ok || !conditionMatchesSchema(property, value) || key == allocation.ConfigKey {
-				return fmt.Errorf("port allocation condition must match a declared config property")
-			}
-			controlKeys[key] = true
+		if err := validatePortAllocation(t, allocation, seen, mappedKeys, allocationsByConfigKey, controlKeys); err != nil {
+			return err
 		}
 	}
+	return validatePortAllocationConflicts(mappedKeys, controlKeys, allocationsByConfigKey)
+}
+
+func validatePortAllocation(t ServerType, allocation PortAllocation, seen, mappedKeys map[string]bool, allocationsByConfigKey map[string][]PortAllocation, controlKeys map[string]bool) error {
+	if !identifier.MatchString(allocation.Name) || seen[allocation.Name] || (allocation.Protocol != "tcp" && allocation.Protocol != "udp") {
+		return fmt.Errorf("invalid or duplicate port allocation")
+	}
+	seen[allocation.Name] = true
+	dynamic := allocation.ConfigKey != ""
+	if dynamic == (allocation.Port != 0) {
+		return fmt.Errorf("port allocation must map one config key or one fixed port")
+	}
+	if !dynamic {
+		if err := validateFixedPortAllocation(allocation); err != nil {
+			return err
+		}
+	} else {
+		if err := validateDynamicPortAllocation(t, allocation, mappedKeys, allocationsByConfigKey, controlKeys); err != nil {
+			return err
+		}
+	}
+	return validateAllocationHostAndWhen(t, allocation, controlKeys)
+}
+
+func validateFixedPortAllocation(allocation PortAllocation) error {
+	if allocation.CountConfigKey != "" {
+		return fmt.Errorf("port allocation must map one config key or one fixed port")
+	}
+	if allocation.Count < 0 || allocation.Count > 65535 {
+		return fmt.Errorf("port allocation count must be 1..65535")
+	}
+	count := allocation.Count
+	if count == 0 {
+		count = 1
+	}
+	if allocation.Port < 1 || allocation.Port > 65535 || allocation.Port+count-1 > 65535 {
+		return fmt.Errorf("fixed endpoint port must be 1..65535")
+	}
+	return nil
+}
+
+func validateDynamicPortAllocation(t ServerType, allocation PortAllocation, mappedKeys map[string]bool, allocationsByConfigKey map[string][]PortAllocation, controlKeys map[string]bool) error {
+	property, ok := t.Configuration.Properties[allocation.ConfigKey]
+	if !ok || (property.Type != "integer" && property.Type != "string") {
+		return fmt.Errorf("port allocation config key must be a declared integer or string")
+	}
+	if property.Secret || len(property.Enum) != 0 {
+		return fmt.Errorf("port allocation config key must be a non-secret, non-enum property")
+	}
+	mappedKeys[allocation.ConfigKey] = true
+	allocationsByConfigKey[allocation.ConfigKey] = append(allocationsByConfigKey[allocation.ConfigKey], allocation)
+	if allocation.CountConfigKey != "" {
+		countProperty, ok := t.Configuration.Properties[allocation.CountConfigKey]
+		if allocation.Count != 0 || !ok || countProperty.Type != "integer" || countProperty.Secret || allocation.CountConfigKey == allocation.ConfigKey {
+			return fmt.Errorf("port allocation count key must be a declared integer")
+		}
+		controlKeys[allocation.CountConfigKey] = true
+	} else if allocation.Count < 0 || allocation.Count > 65535 {
+		return fmt.Errorf("port allocation count must be 1..65535")
+	}
+	if property.Type == "integer" && (allocation.Count > 1 || allocation.CountConfigKey != "") {
+		return fmt.Errorf("integer port config keys can only allocate one port")
+	}
+	return nil
+}
+
+func validateAllocationHostAndWhen(t ServerType, allocation PortAllocation, controlKeys map[string]bool) error {
+	if allocation.Host != "" && allocation.HostConfigKey != "" {
+		return fmt.Errorf("port allocation cannot specify both host and host config key")
+	}
+	if allocation.HostConfigKey != "" {
+		hostProperty, ok := t.Configuration.Properties[allocation.HostConfigKey]
+		if !ok || hostProperty.Type != "string" || hostProperty.Secret || allocation.HostConfigKey == allocation.ConfigKey {
+			return fmt.Errorf("port allocation host key must be a declared string")
+		}
+		controlKeys[allocation.HostConfigKey] = true
+	}
+	for key, value := range allocation.When {
+		property, ok := t.Configuration.Properties[key]
+		if !ok || !conditionMatchesSchema(property, value) || key == allocation.ConfigKey {
+			return fmt.Errorf("port allocation condition must match a declared config property")
+		}
+		controlKeys[key] = true
+	}
+	return nil
+}
+
+func validatePortAllocationConflicts(mappedKeys, controlKeys map[string]bool, allocationsByConfigKey map[string][]PortAllocation) error {
 	for key := range mappedKeys {
 		if controlKeys[key] {
 			return fmt.Errorf("port allocation config key %q cannot also control another allocation", key)
@@ -438,11 +580,8 @@ func conditionMatchesSchema(schema Schema, value any) bool {
 	case "boolean":
 		_, valid = value.(bool)
 	case "integer":
-		switch number := value.(type) {
-		case int:
-			valid = true
-		case float64:
-			valid = number == float64(int(number))
+		if n, ok := toFiniteFloat64(value); ok {
+			valid = n == math.Trunc(n)
 		}
 	}
 	if !valid {
@@ -458,25 +597,38 @@ func conditionMatchesSchema(schema Schema, value any) bool {
 	}
 	return false
 }
+
 func safeRelativePath(p string) bool {
 	return p != "" && p != "." && !path.IsAbs(p) && !strings.ContainsAny(p, "\\:") && path.Clean(p) == p && p != ".." && !strings.HasPrefix(p, "../")
 }
 
-func safeIconPath(p string) bool {
-	if p == "" || p == "." || path.IsAbs(p) || strings.ContainsAny(p, "\\:") || path.Clean(p) != p || p == ".." || strings.HasPrefix(p, "../") || !strings.HasSuffix(p, ".png") || p == "manifest.json" {
-		return false
-	}
+func hasDotPathSegment(p string) bool {
 	for part := range strings.SplitSeq(p, "/") {
 		if strings.HasPrefix(part, ".") {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
+
+func safeIconPath(p string) bool {
+	return safeRelativePath(p) && strings.HasSuffix(p, ".png") && p != "manifest.json" && !hasDotPathSegment(p)
+}
+
 func ValidateSchema(s Schema) error {
 	if s.Secret && s.Default != nil {
 		return fmt.Errorf("secret schema values cannot declare defaults")
 	}
+	if err := validateSchemaStructure(s); err != nil {
+		return err
+	}
+	if err := validateSchemaBounds(s); err != nil {
+		return err
+	}
+	return validateSchemaEnumAndDefault(s)
+}
+
+func validateSchemaStructure(s Schema) error {
 	switch s.Type {
 	case "object":
 		for _, p := range s.Properties {
@@ -497,6 +649,46 @@ func ValidateSchema(s Schema) error {
 	case "string", "number", "integer", "boolean":
 	default:
 		return fmt.Errorf("unsupported schema type %q", s.Type)
+	}
+	return nil
+}
+
+func validateSchemaBounds(s Schema) error {
+	if s.MinLength != nil && *s.MinLength < 0 {
+		return fmt.Errorf("minLength must be >= 0")
+	}
+	if s.MaxLength != nil && *s.MaxLength < 0 {
+		return fmt.Errorf("maxLength must be >= 0")
+	}
+	if s.MinLength != nil && s.MaxLength != nil && *s.MinLength > *s.MaxLength {
+		return fmt.Errorf("minLength cannot exceed maxLength")
+	}
+	if s.Minimum != nil && (math.IsNaN(*s.Minimum) || math.IsInf(*s.Minimum, 0)) {
+		return fmt.Errorf("minimum must be finite")
+	}
+	if s.Maximum != nil && (math.IsNaN(*s.Maximum) || math.IsInf(*s.Maximum, 0)) {
+		return fmt.Errorf("maximum must be finite")
+	}
+	if s.Minimum != nil && s.Maximum != nil && *s.Minimum > *s.Maximum {
+		return fmt.Errorf("minimum cannot exceed maximum")
+	}
+	return nil
+}
+
+func validateSchemaEnumAndDefault(s Schema) error {
+	if len(s.Enum) > 0 {
+		enumSchema := s
+		enumSchema.Enum = nil
+		for i, item := range s.Enum {
+			if err := validateValue(enumSchema, item, fmt.Sprintf("enum[%d]", i)); err != nil {
+				return err
+			}
+		}
+	}
+	if s.Default != nil {
+		if err := validateValue(s, s.Default, "default"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -541,6 +733,7 @@ func SupportsCapability(capabilities Capabilities, requirement string) bool {
 }
 
 func clone(v any) any { b, _ := json.Marshal(v); var out any; _ = json.Unmarshal(b, &out); return out }
+
 func ApplyDefaults(s Schema, value map[string]any) map[string]any {
 	v, _ := clone(value).(map[string]any)
 	if v == nil {
@@ -560,84 +753,167 @@ func ApplyDefaults(s Schema, value map[string]any) map[string]any {
 	}
 	return v
 }
+
 func ValidateConfiguration(s Schema, v any) error { return validateValue(s, v, "configuration") }
+
 func validateValue(s Schema, v any, path string) error {
-	fail := func() error { return fmt.Errorf("%s: invalid %s value", path, s.Type) }
+	var err error
 	switch s.Type {
 	case "object":
-		obj, ok := v.(map[string]any)
-		if !ok {
-			return fail()
-		}
-		for _, key := range s.Required {
-			if _, ok := obj[key]; !ok {
-				return fmt.Errorf("%s.%s: required", path, key)
-			}
-		}
-		for k, x := range obj {
-			p, ok := s.Properties[k]
-			if !ok {
-				return fmt.Errorf("%s.%s: unknown field", path, k)
-			}
-			if e := validateValue(p, x, path+"."+k); e != nil {
-				return e
-			}
-		}
+		err = validateObjectValue(s, v, path)
 	case "array":
-		xs, ok := v.([]any)
-		if !ok || s.Items == nil {
-			return fail()
-		}
-		for i, x := range xs {
-			if e := validateValue(*s.Items, x, fmt.Sprintf("%s[%d]", path, i)); e != nil {
-				return e
-			}
-		}
+		err = validateArrayValue(s, v, path)
 	case "string":
-		x, ok := v.(string)
-		if !ok {
-			return fail()
-		}
-		n := len([]rune(x))
-		if s.MinLength != nil && n < *s.MinLength || s.MaxLength != nil && n > *s.MaxLength {
-			return fail()
-		}
+		err = validateStringValue(s, v, path)
 	case "boolean":
 		if _, ok := v.(bool); !ok {
-			return fail()
+			err = invalidValueErr(path, s.Type)
 		}
 	case "number", "integer":
-		b, e := json.Marshal(v)
-		if e != nil {
-			return fail()
-		}
-		var n float64
-		if json.Unmarshal(b, &n) != nil || math.IsNaN(n) || math.IsInf(n, 0) {
-			return fail()
-		}
-		if s.Type == "integer" && n != math.Trunc(n) || s.Minimum != nil && n < *s.Minimum || s.Maximum != nil && n > *s.Maximum {
-			return fail()
-		}
+		err = validateNumericValue(s, v, path)
 	default:
-		return fail()
+		err = invalidValueErr(path, s.Type)
 	}
-	if len(s.Enum) > 0 {
-		found := false
-		for _, x := range s.Enum {
-			if reflect.DeepEqual(clone(x), clone(v)) {
-				found = true
-			}
+	if err != nil {
+		return err
+	}
+	return validateEnumValue(s, v, path)
+}
+
+func invalidValueErr(path, schemaType string) error {
+	return fmt.Errorf("%s: invalid %s value", path, schemaType)
+}
+
+func validateObjectValue(s Schema, v any, path string) error {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return invalidValueErr(path, s.Type)
+	}
+	for _, key := range s.Required {
+		if _, ok := obj[key]; !ok {
+			return fmt.Errorf("%s.%s: required", path, key)
 		}
-		if !found {
-			return fail()
+	}
+	for k, x := range obj {
+		p, ok := s.Properties[k]
+		if !ok {
+			return fmt.Errorf("%s.%s: unknown field", path, k)
+		}
+		if err := validateValue(p, x, path+"."+k); err != nil {
+			return err
 		}
 	}
 	return nil
 }
+
+func validateArrayValue(s Schema, v any, path string) error {
+	xs, ok := v.([]any)
+	if !ok || s.Items == nil {
+		return invalidValueErr(path, s.Type)
+	}
+	for i, x := range xs {
+		if err := validateValue(*s.Items, x, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStringValue(s Schema, v any, path string) error {
+	x, ok := v.(string)
+	if !ok {
+		return invalidValueErr(path, s.Type)
+	}
+	n := len([]rune(x))
+	if s.MinLength != nil && n < *s.MinLength || s.MaxLength != nil && n > *s.MaxLength {
+		return invalidValueErr(path, s.Type)
+	}
+	return nil
+}
+
+func validateNumericValue(s Schema, v any, path string) error {
+	n, ok := toFiniteFloat64(v)
+	if !ok {
+		return invalidValueErr(path, s.Type)
+	}
+	if s.Type == "integer" && n != math.Trunc(n) {
+		return invalidValueErr(path, s.Type)
+	}
+	if s.Minimum != nil && n < *s.Minimum || s.Maximum != nil && n > *s.Maximum {
+		return invalidValueErr(path, s.Type)
+	}
+	return nil
+}
+
+func validateEnumValue(s Schema, v any, path string) error {
+	if len(s.Enum) == 0 {
+		return nil
+	}
+	for _, allowed := range s.Enum {
+		if valuesEqual(allowed, v) {
+			return nil
+		}
+	}
+	return invalidValueErr(path, s.Type)
+}
+
+func toFiniteFloat64(v any) (float64, bool) {
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case float32:
+		f = float64(n)
+	case int:
+		f = float64(n)
+	case int8:
+		f = float64(n)
+	case int16:
+		f = float64(n)
+	case int32:
+		f = float64(n)
+	case int64:
+		f = float64(n)
+	case uint:
+		f = float64(n)
+	case uint8:
+		f = float64(n)
+	case uint16:
+		f = float64(n)
+	case uint32:
+		f = float64(n)
+	case uint64:
+		f = float64(n)
+	case json.Number:
+		parsed, err := n.Float64()
+		if err != nil {
+			return 0, false
+		}
+		f = parsed
+	default:
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func valuesEqual(left, right any) bool {
+	if lf, lok := toFiniteFloat64(left); lok {
+		if rf, rok := toFiniteFloat64(right); rok {
+			return lf == rf
+		}
+		return false
+	}
+	return reflect.DeepEqual(left, right)
+}
+
 func RedactConfiguration(s Schema, value map[string]any) map[string]any {
 	v, _ := redact(s, value).(map[string]any)
 	return v
 }
+
 func redact(s Schema, v any) any {
 	if s.Secret {
 		return "[REDACTED]"

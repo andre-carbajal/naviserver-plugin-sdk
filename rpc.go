@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const MaxMessageBytes = 16 << 20
+const (
+	MaxMessageBytes    = 16 << 20
+	maxHeaderLineBytes = 8192
+)
 
 // RPCCodeUnsupportedHost identifies a plugin operation that cannot run on the
 // current host platform. The daemon replaces the plugin-provided message with
@@ -49,30 +52,20 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 	headerTerminated := false
 	for range 32 {
 		rawLine, err := r.ReadSlice('\n')
-		line := string(rawLine)
+		if errors.Is(err, bufio.ErrBufferFull) || len(rawLine) > maxHeaderLineBytes {
+			return nil, errors.New("oversized frame header")
+		}
 		if err != nil {
 			return nil, err
 		}
-		if len(line) > 8192 {
-			return nil, errors.New("oversized frame header")
-		}
-		line = strings.TrimRight(line, "\r\n")
+		line := strings.TrimRight(string(rawLine), "\r\n")
 		if line == "" {
 			headerTerminated = true
 			break
 		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			return nil, errors.New("invalid frame header")
-		}
-		if strings.EqualFold(parts[0], "Content-Length") {
-			if length != -1 {
-				return nil, errors.New("duplicate content length")
-			}
-			length, err = strconv.Atoi(strings.TrimSpace(parts[1]))
-			if err != nil {
-				return nil, err
-			}
+		length, err = parseHeaderLine(line, length)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if !headerTerminated {
@@ -85,6 +78,21 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 	_, err := io.ReadFull(r, b)
 	return b, err
 }
+
+func parseHeaderLine(line string, currentLength int) (int, error) {
+	parts := strings.SplitN(line, ":", 2)
+	if len(parts) != 2 {
+		return currentLength, errors.New("invalid frame header")
+	}
+	if !strings.EqualFold(parts[0], "Content-Length") {
+		return currentLength, nil
+	}
+	if currentLength != -1 {
+		return currentLength, errors.New("duplicate content length")
+	}
+	return strconv.Atoi(strings.TrimSpace(parts[1]))
+}
+
 func writeFrame(w io.Writer, m message) error {
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -112,7 +120,6 @@ type Client struct {
 	writeMu      sync.Mutex
 	Notification func(string, json.RawMessage)
 	handler      Handler
-	ctx          context.Context
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 	readErr      error
@@ -128,10 +135,19 @@ func NewClientWithNotifications(r io.Reader, w io.Writer, n func(string, json.Ra
 func NewClientWithHandler(r io.Reader, w io.Writer, h Handler, n func(string, json.RawMessage)) *Client {
 	return newPeer(context.Background(), r, w, h, n)
 }
+
 func newPeer(ctx context.Context, r io.Reader, w io.Writer, h Handler, n func(string, json.RawMessage)) *Client {
 	lifetime, cancel := context.WithCancel(ctx)
-	c := &Client{writer: w, pending: map[uint64]chan message{}, operations: map[string]context.CancelFunc{}, done: make(chan struct{}), Notification: n, handler: h, ctx: lifetime, cancel: cancel}
-	go c.read(r)
+	c := &Client{
+		writer:       w,
+		pending:      map[uint64]chan message{},
+		operations:   map[string]context.CancelFunc{},
+		done:         make(chan struct{}),
+		Notification: n,
+		handler:      h,
+		cancel:       cancel,
+	}
+	go c.read(lifetime, r)
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -141,14 +157,31 @@ func newPeer(ctx context.Context, r io.Reader, w io.Writer, h Handler, n func(st
 	}()
 	return c
 }
+
 func (c *Client) Done() <-chan struct{} { return c.done }
+
+// Wait blocks until the client disconnects and all active request/notification handlers finish.
+func (c *Client) Wait() {
+	<-c.done
+	c.wg.Wait()
+}
+
+// Err returns the transport error that caused the client reader to stop, if any.
+func (c *Client) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readErr
+}
+
 func (c *Client) Close() error {
 	c.once.Do(func() { c.cancel(); c.mu.Lock(); close(c.done); c.mu.Unlock() })
 	return nil
 }
+
 func (c *Client) fail(err error) { c.mu.Lock(); c.readErr = err; c.mu.Unlock(); _ = c.Close() }
-func (c *Client) read(r io.Reader) {
-	br := bufio.NewReader(r)
+
+func (c *Client) read(lifetime context.Context, r io.Reader) {
+	br := bufio.NewReaderSize(r, maxHeaderLineBytes+1)
 	for {
 		b, err := readFrame(br)
 		if err != nil {
@@ -164,17 +197,21 @@ func (c *Client) read(r io.Reader) {
 			return
 		}
 		if m.Method != "" {
-			c.receiveRequest(m)
+			c.receiveRequest(lifetime, m)
 			continue
 		}
-		c.mu.Lock()
-		ch := c.pending[m.ID]
-		c.mu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- m:
-			default:
-			}
+		c.deliverResponse(m)
+	}
+}
+
+func (c *Client) deliverResponse(m message) {
+	c.mu.Lock()
+	ch := c.pending[m.ID]
+	c.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- m:
+		default:
 		}
 	}
 }
@@ -190,92 +227,135 @@ func CallCore(ctx context.Context, method string, input, result any) error {
 	}
 	return peer.Call(ctx, method, input, result)
 }
-func (c *Client) receiveRequest(m message) {
-	c.mu.Lock()
-	select {
-	case <-c.done:
-		c.mu.Unlock()
+
+func (c *Client) receiveRequest(lifetime context.Context, m message) {
+	if !c.tryAcquireHandlerSlot() {
 		return
-	default:
 	}
-	c.wg.Add(1)
-	c.mu.Unlock()
-	dispatched := false
-	defer func() {
-		if !dispatched {
-			c.wg.Done()
-		}
-	}()
 	var op struct {
 		OperationID string `json:"operationId"`
 	}
 	_ = json.Unmarshal(m.Params, &op)
 	if m.Method == "cancel" && m.ID == 0 {
-		c.mu.Lock()
-		if cancel := c.operations[op.OperationID]; cancel != nil {
-			cancel()
-		}
-		c.mu.Unlock()
+		c.cancelOperation(op.OperationID)
+		c.wg.Done()
 		return
 	}
 	if m.ID == 0 && c.Notification != nil {
-		c.Notification(m.Method, m.Params)
+		notify := c.Notification
+		go func() {
+			defer c.wg.Done()
+			notify(m.Method, m.Params)
+		}()
 		return
 	}
-	ctx, cancel := context.WithCancel(c.ctx)
+	ctx, cancel := c.newHandlerContext(lifetime)
+	if !c.registerOperation(op.OperationID, cancel, m.ID) {
+		cancel()
+		c.wg.Done()
+		return
+	}
+	go c.runHandler(ctx, cancel, op.OperationID, m)
+}
+
+func (c *Client) tryAcquireHandlerSlot() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case <-c.done:
+		return false
+	default:
+		c.wg.Add(1)
+		return true
+	}
+}
+
+func (c *Client) cancelOperation(operationID string) {
+	c.mu.Lock()
+	cancel := c.operations[operationID]
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *Client) newHandlerContext(lifetime context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(lifetime)
 	ctx = context.WithValue(ctx, peerKey{}, c)
 	ctx = context.WithValue(ctx, progressKey{}, func(p Progress) error { return c.Notify("progress", p) })
-	if op.OperationID != "" {
-		c.mu.Lock()
-		if _, exists := c.operations[op.OperationID]; exists {
-			c.mu.Unlock()
-			cancel()
-			if m.ID != 0 {
-				_ = c.send(message{JSONRPC: "2.0", ID: m.ID, Error: &RPCError{-32602, "duplicate active operation ID"}})
-			}
-			return
-		}
-		c.operations[op.OperationID] = cancel
-		c.mu.Unlock()
-	}
-	dispatched = true
-	go func() {
-		defer c.wg.Done()
-		defer cancel()
-		defer func() { c.mu.Lock(); delete(c.operations, op.OperationID); c.mu.Unlock() }()
-		var value any
-		var err error
-		if c.handler == nil {
-			err = &RPCError{-32601, "method not found"}
-		} else {
-			value, err = c.handler(ctx, m.Method, m.Params)
-		}
-		if m.ID == 0 {
-			return
-		}
-		out := message{JSONRPC: "2.0", ID: m.ID}
-		if err != nil {
-			if typed, ok := errors.AsType[*RPCError](err); ok {
-				out.Error = typed
-			} else {
-				out.Error = &RPCError{-32000, err.Error()}
-			}
-		} else {
-			out.Result, err = json.Marshal(value)
-			if err != nil {
-				out.Error = &RPCError{-32603, err.Error()}
-			}
-		}
-		if err = c.send(out); err != nil {
-			c.fail(err)
-		}
-	}()
+	return ctx, cancel
 }
+
+func (c *Client) registerOperation(operationID string, cancel context.CancelFunc, id uint64) bool {
+	if operationID == "" {
+		return true
+	}
+	c.mu.Lock()
+	_, exists := c.operations[operationID]
+	if !exists {
+		c.operations[operationID] = cancel
+	}
+	c.mu.Unlock()
+	if exists {
+		if id != 0 {
+			_ = c.send(message{JSONRPC: "2.0", ID: id, Error: &RPCError{-32602, "duplicate active operation ID"}})
+		}
+		return false
+	}
+	return true
+}
+
+func (c *Client) runHandler(ctx context.Context, cancel context.CancelFunc, operationID string, m message) {
+	defer c.wg.Done()
+	defer cancel()
+	if operationID != "" {
+		defer func() {
+			c.mu.Lock()
+			delete(c.operations, operationID)
+			c.mu.Unlock()
+		}()
+	}
+	value, err := c.invokeHandler(ctx, m.Method, m.Params)
+	if m.ID == 0 {
+		return
+	}
+	if sendErr := c.send(buildRPCResponse(m.ID, value, err)); sendErr != nil {
+		c.fail(sendErr)
+	}
+}
+
+func (c *Client) invokeHandler(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if c.handler == nil {
+		return nil, &RPCError{-32601, "method not found"}
+	}
+	return c.handler(ctx, method, params)
+}
+
+func buildRPCResponse(id uint64, value any, err error) message {
+	out := message{JSONRPC: "2.0", ID: id}
+	if err != nil {
+		if typed, ok := errors.AsType[*RPCError](err); ok {
+			out.Error = typed
+			return out
+		}
+		out.Error = &RPCError{-32000, err.Error()}
+		return out
+	}
+	raw, marshalErr := json.Marshal(value)
+	if marshalErr != nil {
+		out.Error = &RPCError{-32603, marshalErr.Error()}
+		return out
+	}
+	out.Result = raw
+	return out
+}
+
 func (c *Client) send(m message) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return writeFrame(c.writer, m)
 }
+
 func (c *Client) Notify(method string, input any) error {
 	p, err := json.Marshal(input)
 	if err != nil {
@@ -283,6 +363,7 @@ func (c *Client) Notify(method string, input any) error {
 	}
 	return c.send(message{JSONRPC: "2.0", Method: method, Params: p})
 }
+
 func (c *Client) Call(ctx context.Context, method string, input, result any) error {
 	p, err := json.Marshal(input)
 	if err != nil {
@@ -302,28 +383,13 @@ func (c *Client) Call(ctx context.Context, method string, input, result any) err
 	if err := c.send(message{JSONRPC: "2.0", ID: id, Method: method, Params: p}); err != nil {
 		return fmt.Errorf("%w: %v", ErrDisconnected, err)
 	}
+	return c.awaitCallResponse(ctx, p, ch, result)
+}
+
+func (c *Client) awaitCallResponse(ctx context.Context, params []byte, ch <-chan message, result any) error {
 	select {
 	case <-ctx.Done():
-		var op struct {
-			OperationID string `json:"operationId"`
-		}
-		_ = json.Unmarshal(p, &op)
-		if op.OperationID == "" {
-			return ctx.Err()
-		}
-		if err := c.Notify("cancel", map[string]string{"operationId": op.OperationID}); err != nil {
-			return fmt.Errorf("%w: cancellation notification could not be sent", ErrCancelUnacknowledged)
-		}
-		timer := time.NewTimer(operationCancelAckTimeout)
-		defer timer.Stop()
-		select {
-		case <-ch:
-			return ctx.Err()
-		case <-c.done:
-			return ErrDisconnected
-		case <-timer.C:
-			return ErrCancelUnacknowledged
-		}
+		return c.handleCanceledCall(ctx, params, ch)
 	case <-c.done:
 		return ErrDisconnected
 	case m := <-ch:
@@ -337,6 +403,29 @@ func (c *Client) Call(ctx context.Context, method string, input, result any) err
 	}
 }
 
+func (c *Client) handleCanceledCall(ctx context.Context, params []byte, ch <-chan message) error {
+	var op struct {
+		OperationID string `json:"operationId"`
+	}
+	_ = json.Unmarshal(params, &op)
+	if op.OperationID == "" {
+		return ctx.Err()
+	}
+	if err := c.Notify("cancel", map[string]string{"operationId": op.OperationID}); err != nil {
+		return fmt.Errorf("%w: cancellation notification could not be sent", ErrCancelUnacknowledged)
+	}
+	timer := time.NewTimer(operationCancelAckTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return ctx.Err()
+	case <-c.done:
+		return ErrDisconnected
+	case <-timer.C:
+		return ErrCancelUnacknowledged
+	}
+}
+
 type progressKey struct{}
 
 func ReportProgress(ctx context.Context, p Progress) error {
@@ -346,17 +435,14 @@ func ReportProgress(ctx context.Context, p Progress) error {
 	}
 	return fn(p)
 }
+
 func Serve(ctx context.Context, r io.Reader, w io.Writer, h Handler) error {
 	c := newPeer(ctx, r, w, h, nil)
-	<-c.Done()
-	// Wait for handler cleanup after EOF/cancellation. Handlers must obey context.
-	c.wg.Wait()
+	c.Wait()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	err := c.readErr
-	c.mu.Unlock()
+	err := c.Err()
 	if errors.Is(err, io.EOF) {
 		return nil
 	}

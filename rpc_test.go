@@ -154,6 +154,67 @@ func TestFrameRejectsOversizeAndDuplicate(t *testing.T) {
 			t.Fatal("accepted invalid frame")
 		}
 	}
+	// Header line exceeding 8192 bytes must be rejected while <= 8192 succeeds.
+	okHeader := "Content-Length: 1\r\nX-Pad: " + strings.Repeat("a", 8100) + "\r\n\r\nx"
+	if got, err := readFrame(bufio.NewReaderSize(strings.NewReader(okHeader), maxHeaderLineBytes+1)); err != nil || string(got) != "x" {
+		t.Fatalf("expected <=8192 header line to succeed, got %q %v", got, err)
+	}
+	oversizedHeader := "Content-Length: 1\r\nX-Pad: " + strings.Repeat("a", 8200) + "\r\n\r\nx"
+	if _, err := readFrame(bufio.NewReaderSize(strings.NewReader(oversizedHeader), maxHeaderLineBytes+1)); err == nil {
+		t.Fatal("accepted >8192 header line")
+	}
+}
+
+func TestNotificationCanCallClientWithoutDeadlock(t *testing.T) {
+	cr, sw := io.Pipe()
+	sr, cw := io.Pipe()
+	defer cr.Close()
+	defer sw.Close()
+	defer sr.Close()
+	defer cw.Close()
+
+	replied := make(chan string, 1)
+	var client *Client
+	client = NewClientWithNotifications(cr, cw, func(method string, _ json.RawMessage) {
+		if method == "ping" {
+			var res string
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := client.Call(ctx, "echo", nil, &res); err != nil {
+				t.Errorf("Call inside Notification failed: %v", err)
+				return
+			}
+			replied <- res
+		}
+	})
+	defer client.Close()
+
+	server := NewClientWithHandler(sr, sw, func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
+		if method == "echo" {
+			return "ok", nil
+		}
+		return nil, &RPCError{Code: -32601, Message: "method not found"}
+	}, nil)
+	defer server.Close()
+
+	if err := server.Notify("ping", nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-replied:
+		if got != "ok" {
+			t.Fatalf("unexpected reply: %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("notification calling Client.Call deadlocked or timed out")
+	}
+
+	_ = sw.Close()
+	_ = cw.Close()
+	client.Wait()
+	if err := client.Err(); err == nil {
+		t.Fatal("expected non-nil Err after pipe close")
+	}
 }
 
 func TestFrameRequiresHeaderTerminator(t *testing.T) {

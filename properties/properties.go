@@ -41,8 +41,10 @@ func ParseFile(path string) (*File, error) {
 
 // Parse parses a properties document from r.
 func Parse(r io.Reader) (*File, error) {
+	const maxLineBytes = 1024 * 1024
 	props := &File{}
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
 	for scanner.Scan() {
 		rawLine := scanner.Text()
 		l := line{raw: rawLine}
@@ -164,6 +166,12 @@ func (f *File) WriteAtomic(path string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("failed to create properties directory: %w", err)
 	}
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	tmp, err := os.CreateTemp(dir, ".properties-*")
 	if err != nil {
 		return err
@@ -171,7 +179,15 @@ func (f *File) WriteAtomic(path string) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(f.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

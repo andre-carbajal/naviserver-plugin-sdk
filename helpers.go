@@ -3,15 +3,23 @@ package pluginsdk
 import (
 	"archive/zip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+)
+
+const (
+	maxIntVal = int64(^uint(0) >> 1)
+	minIntVal = -maxIntVal - 1
 )
 
 // ReportServerProgress forwards a progress update for the active operation when an OperationID is present.
@@ -85,26 +93,31 @@ func CopyDir(ctx context.Context, src, dst string, opts CopyDirOptions) error {
 				return e
 			}
 		}
-		info, e := d.Info()
-		if e != nil {
-			return e
-		}
-		in, e := os.Open(path)
-		if e != nil {
-			return e
-		}
-		defer in.Close()
-		out, e := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
-		if e != nil {
-			return e
-		}
-		_, e = io.Copy(out, in)
-		closeErr := out.Close()
-		if e != nil {
-			return e
-		}
-		return closeErr
+		return copyRegularFile(path, target, d)
 	})
+}
+
+func copyRegularFile(src, dst string, d os.DirEntry) error {
+	info, err := d.Info()
+	if err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 // HasAllConsents reports whether receipts satisfy every required consent with
@@ -136,24 +149,89 @@ func ConfigString(cfg map[string]any, key, def string) string {
 	return def
 }
 
-// ConfigInt returns the integer value for key in cfg, or def if missing or non-numeric.
+// ConfigInt returns the integer value for key in cfg, or def if missing, non-numeric, or non-integral.
 func ConfigInt(cfg map[string]any, key string, def int) int {
 	if cfg == nil {
 		return def
 	}
-	switch v := cfg[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	case string:
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			return n
-		}
+	if n, ok := parseConfigInt(cfg[key]); ok {
+		return n
 	}
 	return def
+}
+
+func parseConfigInt(raw any) (int, bool) {
+	switch v := raw.(type) {
+	case int:
+		return v, true
+	case int8:
+		return int(v), true
+	case int16:
+		return int(v), true
+	case int32:
+		return int(v), true
+	case int64:
+		if v < minIntVal || v > maxIntVal {
+			return 0, false
+		}
+		return int(v), true
+	case uint:
+		if uint64(v) > uint64(maxIntVal) {
+			return 0, false
+		}
+		return int(v), true
+	case uint8:
+		return int(v), true
+	case uint16:
+		return int(v), true
+	case uint32:
+		return int(v), true
+	case uint64:
+		if v > uint64(maxIntVal) {
+			return 0, false
+		}
+		return int(v), true
+	case float32:
+		return floatToInt(float64(v))
+	case float64:
+		return floatToInt(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			if n < minIntVal || n > maxIntVal {
+				return 0, false
+			}
+			return int(n), true
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return 0, false
+		}
+		return floatToInt(f)
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || n < minIntVal || n > maxIntVal {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func floatToInt(f float64) (int, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+		return 0, false
+	}
+	const minFloatInt64 = -9223372036854775808.0
+	const maxFloatInt64 = 9223372036854775808.0
+	if f < minFloatInt64 || f >= maxFloatInt64 {
+		return 0, false
+	}
+	n := int64(f)
+	if n < minIntVal || n > maxIntVal {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // ConfigBool returns the boolean value for key in cfg, or def if missing or non-boolean.
@@ -177,15 +255,11 @@ func ConfigFloat(cfg map[string]any, key string, def float64) float64 {
 	if cfg == nil {
 		return def
 	}
-	switch v := cfg[key].(type) {
-	case float64:
-		return v
-	case int:
-		return float64(v)
-	case int64:
-		return float64(v)
-	case string:
-		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+	if f, ok := toFiniteFloat64(cfg[key]); ok {
+		return f
+	}
+	if s, ok := cfg[key].(string); ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return f
 		}
 	}
@@ -194,6 +268,8 @@ func ConfigFloat(cfg map[string]any, key string, def float64) float64 {
 
 // ApplySchemaDefaults returns a shallow copy of cfg populated with schema property defaults
 // for any missing keys.
+//
+// Deprecated: Use ApplyDefaults.
 func ApplySchemaDefaults(schema Schema, cfg map[string]any) map[string]any {
 	out := make(map[string]any, len(schema.Properties))
 	for k, prop := range schema.Properties {
@@ -253,85 +329,120 @@ func ExtractZip(ctx context.Context, srcPath, dstDir string, opts ExtractZipOpti
 
 	var totalBytes int64
 	var fileCount int
-
 	for _, f := range reader.File {
-		if err := ctx.Err(); err != nil {
+		if err := extractZipEntry(ctx, f, cleanDst, opts, &totalBytes, &fileCount); err != nil {
 			return err
-		}
-		if opts.MaxFiles > 0 && fileCount >= opts.MaxFiles {
-			return fmt.Errorf("zip archive exceeds maximum file count (%d)", opts.MaxFiles)
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlinks in zip archive are not supported: %s", f.Name)
-		}
-		cleanName := filepath.ToSlash(filepath.Clean(f.Name))
-		if cleanName == "." || cleanName == "" {
-			continue
-		}
-		if strings.HasPrefix(cleanName, "/") || strings.HasPrefix(cleanName, "../") || cleanName == ".." {
-			return fmt.Errorf("illegal path in zip archive: %s", f.Name)
-		}
-		if opts.Skip != nil && opts.Skip(cleanName) {
-			continue
-		}
-
-		target := filepath.Join(cleanDst, filepath.FromSlash(cleanName))
-		rel, err := filepath.Rel(cleanDst, target)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			return fmt.Errorf("zip path escapes destination directory: %s", f.Name)
-		}
-
-		fileCount++
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0755); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-			return err
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		mode := f.Mode().Perm()
-		if mode == 0 {
-			mode = 0644
-		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
-		if err != nil {
-			rc.Close()
-			return err
-		}
-
-		var readerLimited io.Reader = rc
-		if opts.MaxTotalBytes > 0 {
-			remaining := opts.MaxTotalBytes - totalBytes
-			if remaining < 0 {
-				out.Close()
-				rc.Close()
-				return fmt.Errorf("zip archive exceeds maximum extracted size (%d bytes)", opts.MaxTotalBytes)
-			}
-			readerLimited = io.LimitReader(rc, remaining+1)
-		}
-		n, copyErr := io.Copy(out, readerLimited)
-		closeOutErr := out.Close()
-		closeInErr := rc.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeOutErr != nil {
-			return closeOutErr
-		}
-		if closeInErr != nil {
-			return closeInErr
-		}
-		totalBytes += n
-		if opts.MaxTotalBytes > 0 && totalBytes > opts.MaxTotalBytes {
-			return fmt.Errorf("zip archive exceeds maximum extracted size (%d bytes)", opts.MaxTotalBytes)
 		}
 	}
 	return nil
+}
+
+func extractZipEntry(ctx context.Context, f *zip.File, cleanDst string, opts ExtractZipOptions, totalBytes *int64, fileCount *int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if opts.MaxFiles > 0 && *fileCount >= opts.MaxFiles {
+		return fmt.Errorf("zip archive exceeds maximum file count (%d)", opts.MaxFiles)
+	}
+	if f.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("symlinks in zip archive are not supported: %s", f.Name)
+	}
+	cleanName, skip, err := validateZipEntryName(f.Name)
+	if err != nil {
+		return err
+	}
+	if skip || (opts.Skip != nil && opts.Skip(cleanName)) {
+		return nil
+	}
+	target, err := resolveZipTarget(cleanDst, cleanName, f.Name)
+	if err != nil {
+		return err
+	}
+
+	*fileCount++
+	if f.FileInfo().IsDir() {
+		return os.MkdirAll(target, 0755)
+	}
+	return writeZipFile(f, target, opts.MaxTotalBytes, totalBytes)
+}
+
+func validateZipEntryName(name string) (string, bool, error) {
+	if strings.ContainsAny(name, "\\:") || strings.HasPrefix(name, "/") {
+		return "", false, fmt.Errorf("illegal path in zip archive: %s", name)
+	}
+	if name == "" || name == "." || name == "./" {
+		return "", true, nil
+	}
+	trimmed := strings.TrimSuffix(name, "/")
+	cleanName := path.Clean(trimmed)
+	if cleanName == "." {
+		return "", true, nil
+	}
+	if !safeRelativePath(cleanName) {
+		return "", false, fmt.Errorf("illegal path in zip archive: %s", name)
+	}
+	return cleanName, false, nil
+}
+
+func resolveZipTarget(cleanDst, cleanName, rawName string) (string, error) {
+	target := filepath.Join(cleanDst, filepath.FromSlash(cleanName))
+	rel, err := filepath.Rel(cleanDst, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("zip path escapes destination directory: %s", rawName)
+	}
+	return target, nil
+}
+
+func writeZipFile(f *zip.File, target string, maxTotalBytes int64, totalBytes *int64) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	mode := f.Mode().Perm()
+	if mode == 0 {
+		mode = 0644
+	}
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		_ = rc.Close()
+		return err
+	}
+
+	readerLimited, err := limitedZipReader(rc, maxTotalBytes, *totalBytes)
+	if err != nil {
+		_ = out.Close()
+		_ = rc.Close()
+		return err
+	}
+	n, copyErr := io.Copy(out, readerLimited)
+	closeOutErr := out.Close()
+	closeInErr := rc.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeOutErr != nil {
+		return closeOutErr
+	}
+	if closeInErr != nil {
+		return closeInErr
+	}
+	*totalBytes += n
+	if maxTotalBytes > 0 && *totalBytes > maxTotalBytes {
+		return fmt.Errorf("zip archive exceeds maximum extracted size (%d bytes)", maxTotalBytes)
+	}
+	return nil
+}
+
+func limitedZipReader(rc io.Reader, maxTotalBytes, totalBytes int64) (io.Reader, error) {
+	if maxTotalBytes <= 0 {
+		return rc, nil
+	}
+	remaining := maxTotalBytes - totalBytes
+	if remaining < 0 {
+		return nil, fmt.Errorf("zip archive exceeds maximum extracted size (%d bytes)", maxTotalBytes)
+	}
+	return io.LimitReader(rc, remaining+1), nil
 }

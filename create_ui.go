@@ -1,9 +1,14 @@
 package pluginsdk
 
 import (
-	"fmt"
 	"html"
+	"regexp"
 	"strings"
+)
+
+var (
+	closingStyleTagPattern  = regexp.MustCompile(`(?i)</style`)
+	closingScriptTagPattern = regexp.MustCompile(`(?i)</script`)
 )
 
 // CreateBridgeBaseCSS provides the shared responsive form layout styling used by
@@ -17,11 +22,12 @@ const CreateBridgeBaseCSS = `form{display:grid;gap:14px}label{display:grid;gap:6
 const CreateBridgeJS = `window.NaviCreateBridge=(function(){
 let channel=null,sequence=0;const pending=new Map();
 function rpc(method,params,timeoutMs=30000){
+  if(!channel)return Promise.reject(new Error('Bridge channel not connected'));
   const id=String(++sequence);
   return new Promise((resolve,reject)=>{
-    pending.set(id,{resolve,reject});
+    const timer=setTimeout(()=>{const p=pending.get(id);if(p){pending.delete(id);p.reject(new Error('Provider request timed out'));}},timeoutMs);
+    pending.set(id,{resolve,reject,timer});
     channel.postMessage({type:'naviserver:rpc',id,method,params});
-    setTimeout(()=>{const p=pending.get(id);if(p){pending.delete(id);p.reject(new Error('Provider request timed out'));}},timeoutMs);
   });
 }
 function draft(valid,data){
@@ -48,13 +54,15 @@ function connect({form,onReady}){
     if(event.source!==parent||event.data?.type!=='naviserver:init'||!event.ports[0]||channel)return;
     channel=event.ports[0];
     channel.onmessage=({data})=>{
-      if(data.type==='naviserver:busy'){
+      if(!data)return;
+      if(data?.type==='naviserver:busy'){
         if(form){for(const control of form.elements)control.disabled=!!data.busy;}
         return;
       }
       const p=pending.get(String(data.id));
       if(!p)return;
       pending.delete(String(data.id));
+      if(typeof clearTimeout==='function')clearTimeout(p.timer);
       if(data.error)p.reject(new Error(typeof data.error==='string'?data.error:data.error.message));
       else p.resolve(data.result);
     };
@@ -83,14 +91,14 @@ func RenderCreateHTML(spec CreatePageSpec) []byte {
 	b.WriteString("</title>\n<style>")
 	b.WriteString(CreateBridgeBaseCSS)
 	if spec.ExtraCSS != "" {
-		b.WriteString(spec.ExtraCSS)
+		b.WriteString(closingStyleTagPattern.ReplaceAllString(spec.ExtraCSS, `\3c /style`))
 	}
 	b.WriteString("</style>\n")
 	b.WriteString(spec.BodyHTML)
 	b.WriteString("\n<script>\n'use strict';\n")
 	b.WriteString(CreateBridgeJS)
 	b.WriteString("\n")
-	b.WriteString(spec.ScriptJS)
+	b.WriteString(closingScriptTagPattern.ReplaceAllString(spec.ScriptJS, `<\/script`))
 	b.WriteString("\n</script></html>")
-	return []byte(fmt.Sprint(b.String()))
+	return []byte(b.String())
 }
