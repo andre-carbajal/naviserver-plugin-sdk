@@ -104,6 +104,8 @@ type UIContribution struct {
 	Scope                string            `json:"scope"`
 	Path                 string            `json:"path"`
 	TypeID               string            `json:"typeId,omitempty"`
+	Placement            string            `json:"placement,omitempty"`
+	Icon                 string            `json:"icon,omitempty"`
 }
 type Endpoint struct {
 	PortEnd  int    `json:"portEnd,omitempty"`

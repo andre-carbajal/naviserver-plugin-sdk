@@ -373,6 +373,14 @@ func validateUIContribution(ui UIContribution, entryPoint string, typesByID map[
 	if ui.Scope != "global" && ui.Scope != "server" && ui.Scope != "create" {
 		return fmt.Errorf("invalid contribution scope")
 	}
+	switch ui.Placement {
+	case "", "after:overview", "after:console", "after:files", "after:addons", "end":
+	default:
+		return fmt.Errorf("invalid contribution placement")
+	}
+	if ui.Icon != "" && !identifier.MatchString(ui.Icon) {
+		return fmt.Errorf("invalid contribution icon")
+	}
 	if err := validateUIServerTypeAndCapabilities(ui, typesByID, bindings); err != nil {
 		return err
 	}

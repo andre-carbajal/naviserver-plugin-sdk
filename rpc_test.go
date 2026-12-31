@@ -375,9 +375,16 @@ func TestManifestRejectsPrivateResourcesAndUndeclaredOperations(t *testing.T) {
 	m = base
 	m.UI = append([]UIContribution{}, base.UI...)
 	m.UI[0].Titles = map[string]string{"en": "Players", "es": "Jugadores"}
+	m.UI[0].Placement = "after:console"
+	m.UI[0].Icon = "users"
 	if err := ValidateManifest(m); err != nil {
-		t.Fatalf("valid localized titles rejected: %v", err)
+		t.Fatalf("valid localized titles and placement rejected: %v", err)
 	}
+	m.UI[0].Placement = "invalid-slot"
+	if ValidateManifest(m) == nil {
+		t.Fatal("invalid placement accepted")
+	}
+	m.UI[0].Placement = ""
 	m.UI[0].Titles = map[string]string{"es": ""}
 	if ValidateManifest(m) == nil {
 		t.Fatal("empty localized title accepted")
