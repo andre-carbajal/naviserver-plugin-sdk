@@ -78,9 +78,7 @@ declaration is accepted when loading older packages, but new instances cannot
 be provisioned until a networked type declares its endpoints (or explicitly
 declares none). The core persists endpoint assignments with instance
 configuration, retains matching assignments on edits, and checks them again
-before launch. A recipe's literal execution ports remain fixed; its declared
-`portVariable` endpoints are allocated by the same pool. These are local bind
-ports, not necessarily public/NAT-facing ports.
+before launch. These are local bind ports, not necessarily public/NAT-facing ports.
 
 `ValidateManifest` enforces identity, manifest/protocol major, package-relative entrypoint, operation/contribution identity and scope, and explicitly declared non-private UI resources. `SupportsPlatform` checks exact OS/architecture pairs; distribution/minimum OS versions need installer checks. `VersionMatches` accepts exact SemVer, `*`, whitespace-separated comparators and `||` alternatives. Use `>=1.0.0 <2.0.0`, not caret/tilde shorthand.
 
@@ -99,14 +97,6 @@ An icon is optional and clients should retain a text/initials fallback.
 The bundled Java and Bedrock adapters export their local icon files with
 `<plugin> --write-assets DIRECTORY`; development, release and container build
 scripts include those exported assets beside the plugin executable.
-
-## Optional recipe provider binding
-
-Recipe schema v1 has no provider binding. A recipe v2 can allow one optional provider with `{ "pluginId": "example-provider", "versionRange": ">=1.0.0 <2.0.0" }`. The plugin manifest stays schema/protocol major 1 and reciprocates with `providerBindings`, each naming a `recipe.<id>` `typeId`, `recipeVersionRange` and offered provider-only capabilities (`players`, `addons`, declared metrics). Offered capabilities must be a subset of the recipe's v2 allowlist. The core exposes their intersection; a missing/incompatible provider contributes no optional UI/capability and cannot disable the recipe.
-
-A bound contribution uses the target recipe `typeId`; `requiresCapabilities` can name `players`, `addons` or `metric:<id>`. Its `operations` must still be declared with the matching scope/permission. Calls include the exact installed `pluginVersion`; recipe-backed calls also carry the immutable recipe reference. The core rechecks binding, recipe pin, contribution, capability and user permission on every request. A provider binding never grants execution-plan ownership or direct process/file control. Backend packages are trusted code, not sandboxed.
-
-A provider-only package may omit `types` when it declares at least one valid `providerBindings` entry. It still requires its platform, entrypoint and any UI/operations it exposes; a manifest with neither owned types nor provider bindings is rejected.
 
 The daemon supervises plugin availability separately from game state, restarts disconnected plugin processes and supplies current contexts. Plugin crashes cannot cancel the core-owned game lifetime. This does not promise daemon-restart survival or a sandbox. The executable has the daemon account permissions.
 
@@ -153,9 +143,7 @@ or filesystem context before creation. Do not reuse server-scoped operations.
 An executable plugin-owned type is creatable only when its manifest has exactly
 one matching `scope: "create"` contribution. A legacy plugin without one may
 still load and manage associated servers, but NaviServer will not create new
-servers of that type; the SDK schema is not a UI fallback. Recipe creation retains its existing
-declarative schema flow and any explicitly bound optional provider contribution;
-this requirement does not make recipe provider screens mandatory. For
+servers of that type; the SDK schema is not a UI fallback. For
 executable plugin types, `types[].configuration` remains the backend validation
 contract for the draft proposed by the packaged screen. Lookup failure or a
 missing contribution keeps creation unavailable; a declared screen that fails
@@ -176,7 +164,7 @@ theme; Bedrock supplies its own packaged creation UI.
 The parent fetches the allowlisted HTML with its authenticated API client and
 renders `srcdoc` in an opaque `allow-scripts` iframe. The init message identifies
 plugin ID/version and contribution ID; server identity is supplied only to
-server-scoped screens, and a recipe pin only to a bound recipe-provider screen.
+server-scoped screens.
 Create screens receive no server ID, filesystem path, token, cookie or consent
 receipt. Inline scripts/styles are supported; direct network calls, form
 submission and same-origin access are blocked by CSP.

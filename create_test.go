@@ -47,54 +47,6 @@ func TestRenderCreateHTMLEscapesClosingTagsAndBridgeSafety(t *testing.T) {
 	}
 }
 
-func TestManifestBindsUIToDeclaredRecipeCapabilities(t *testing.T) {
-	m := Manifest{SchemaVersion: 1, ID: "recipe-tools", Name: "Recipe Tools", Version: "1.2.0", NaviServerRange: "*", ProtocolMajor: 1, EntryPoint: "plugin", Platforms: []Platform{{OS: runtime.GOOS, Arch: runtime.GOARCH}}, Types: []ServerType{{ID: "own-game", Name: "Own Game", Configuration: Schema{Type: "object"}}}, ProviderBindings: []TypeBinding{{TypeID: "recipe.example.dedicated", RecipeVersionRange: ">=2.0.0 <3.0.0", Capabilities: Capabilities{Players: true, Metrics: []MetricDescriptor{{ID: "ticks", Name: "Ticks", Type: "integer", Unit: "tick/s"}}}}}, UI: []UIContribution{{ID: "players", Title: "Players", Scope: "server", TypeID: "recipe.example.dedicated", Path: "players.html", RequiresCapabilities: []string{"players", "metric:ticks"}}}}
-	if err := ValidateManifest(m); err != nil {
-		t.Fatalf("compatible recipe provider manifest rejected: %v", err)
-	}
-	bad := m
-	bad.ProviderBindings = append([]TypeBinding(nil), m.ProviderBindings...)
-	bad.ProviderBindings[0].Capabilities.Players = false
-	if ValidateManifest(bad) == nil {
-		t.Fatal("UI requiring an undeclared provider capability accepted")
-	}
-	bad = m
-	bad.ProviderBindings = append([]TypeBinding(nil), m.ProviderBindings...)
-	bad.ProviderBindings[0].RecipeVersionRange = "not-a-range"
-	if ValidateManifest(bad) == nil {
-		t.Fatal("invalid recipe compatibility range accepted")
-	}
-	bad = m
-	bad.ProviderBindings = append(append([]TypeBinding(nil), m.ProviderBindings...), m.ProviderBindings[0])
-	if ValidateManifest(bad) == nil {
-		t.Fatal("duplicate type binding accepted")
-	}
-}
-
-func TestProviderOnlyManifestMayOmitOwnedGameTypes(t *testing.T) {
-	manifest := Manifest{
-		SchemaVersion: 1, ID: "recipe-tools", Name: "Recipe Tools", Version: "1.2.0",
-		NaviServerRange: "*", ProtocolMajor: 1, EntryPoint: "plugin",
-		Platforms: []Platform{{OS: runtime.GOOS, Arch: runtime.GOARCH}},
-		ProviderBindings: []TypeBinding{{
-			TypeID: "recipe.example.dedicated", RecipeVersionRange: ">=2.0.0 <3.0.0",
-			Capabilities: Capabilities{Players: true},
-		}},
-		UI: []UIContribution{{
-			ID: "players", Title: "Players", Scope: "server",
-			TypeID: "recipe.example.dedicated", Path: "players.html",
-			RequiresCapabilities: []string{"players"},
-		}},
-	}
-	if err := ValidateManifest(manifest); err != nil {
-		t.Fatalf("provider-only package rejected: %v", err)
-	}
-	manifest.ProviderBindings = nil
-	if err := ValidateManifest(manifest); err == nil {
-		t.Fatal("manifest without owned types or provider bindings accepted")
-	}
-}
-
 func TestValidateManifestAcceptsNestedUIResourcesAndRejectsUnsafePaths(t *testing.T) {
 	manifest := Manifest{
 		SchemaVersion: SchemaVersion, ProtocolMajor: ProtocolMajor,

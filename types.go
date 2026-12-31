@@ -21,7 +21,6 @@ type Manifest struct {
 	Icon                string                `json:"icon,omitempty"`
 	PluginConfiguration *Schema               `json:"pluginConfiguration,omitempty"`
 	Types               []ServerType          `json:"types"`
-	ProviderBindings    []TypeBinding         `json:"providerBindings,omitempty"`
 	Operations          []OperationDescriptor `json:"operations,omitempty"`
 	UI                  []UIContribution      `json:"ui,omitempty"`
 }
@@ -58,13 +57,6 @@ type PortAllocation struct {
 	Primary        bool           `json:"primary,omitempty"`
 }
 
-// TypeBinding lets a provider package contribute optional, non-execution behavior
-// to a recipe-owned type when both sides declare compatible versions/capabilities.
-type TypeBinding struct {
-	TypeID             string       `json:"typeId"`
-	RecipeVersionRange string       `json:"recipeVersionRange"`
-	Capabilities       Capabilities `json:"capabilities"`
-}
 type Capabilities struct {
 	Console bool               `json:"console"`
 	Files   bool               `json:"files"`

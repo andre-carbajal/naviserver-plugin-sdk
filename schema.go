@@ -207,15 +207,11 @@ func ValidateManifest(m Manifest) error {
 	if err != nil {
 		return err
 	}
-	bindings, err := validateProviderBindings(m.ProviderBindings)
-	if err != nil {
-		return err
-	}
 	operations, err := validateOperations(m.Operations)
 	if err != nil {
 		return err
 	}
-	return validateUIContributions(m, typesByID, bindings, operations)
+	return validateUIContributions(m, typesByID, operations)
 }
 
 func validateManifestHeader(m Manifest) error {
@@ -237,8 +233,8 @@ func validateManifestHeader(m Manifest) error {
 	if err := validatePlatforms(m.Platforms); err != nil {
 		return err
 	}
-	if len(m.Types) == 0 && len(m.ProviderBindings) == 0 {
-		return fmt.Errorf("missing server types or provider bindings")
+	if len(m.Types) == 0 {
+		return fmt.Errorf("missing server types")
 	}
 	if m.PluginConfiguration != nil {
 		if m.PluginConfiguration.Type != "object" {
@@ -289,33 +285,6 @@ func validateServerTypes(m Manifest) (map[string]ServerType, error) {
 	return typesByID, nil
 }
 
-func validateProviderBindings(providerBindings []TypeBinding) (map[string]TypeBinding, error) {
-	bindings := make(map[string]TypeBinding, len(providerBindings))
-	for _, binding := range providerBindings {
-		if err := validateProviderBinding(binding); err != nil {
-			return nil, err
-		}
-		if _, duplicate := bindings[binding.TypeID]; duplicate {
-			return nil, fmt.Errorf("duplicate recipe provider binding")
-		}
-		bindings[binding.TypeID] = binding
-	}
-	return bindings, nil
-}
-
-func validateProviderBinding(binding TypeBinding) error {
-	if !strings.HasPrefix(binding.TypeID, "recipe.") || !identifier.MatchString(binding.TypeID) || len(binding.TypeID) <= len("recipe.") {
-		return fmt.Errorf("invalid recipe provider binding")
-	}
-	if ValidateVersionConstraint(binding.RecipeVersionRange) != nil {
-		return fmt.Errorf("invalid recipe provider binding")
-	}
-	if binding.Capabilities.Console || binding.Capabilities.Files || binding.Capabilities.Backups {
-		return fmt.Errorf("invalid recipe provider binding")
-	}
-	return ValidateMetricDescriptors(binding.Capabilities.Metrics)
-}
-
 func validateOperations(ops []OperationDescriptor) (map[string]OperationDescriptor, error) {
 	operations := make(map[string]OperationDescriptor, len(ops))
 	for _, op := range ops {
@@ -349,7 +318,7 @@ func validateOperationPermission(op OperationDescriptor) error {
 	return nil
 }
 
-func validateUIContributions(m Manifest, typesByID map[string]ServerType, bindings map[string]TypeBinding, operations map[string]OperationDescriptor) error {
+func validateUIContributions(m Manifest, typesByID map[string]ServerType, operations map[string]OperationDescriptor) error {
 	contributions := make(map[string]bool, len(m.UI))
 	creationTypes := map[string]bool{}
 	for _, ui := range m.UI {
@@ -362,14 +331,14 @@ func validateUIContributions(m Manifest, typesByID map[string]ServerType, bindin
 			}
 		}
 		contributions[ui.ID] = true
-		if err := validateUIContribution(ui, m.EntryPoint, typesByID, bindings, operations, creationTypes); err != nil {
+		if err := validateUIContribution(ui, m.EntryPoint, typesByID, operations, creationTypes); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateUIContribution(ui UIContribution, entryPoint string, typesByID map[string]ServerType, bindings map[string]TypeBinding, operations map[string]OperationDescriptor, creationTypes map[string]bool) error {
+func validateUIContribution(ui UIContribution, entryPoint string, typesByID map[string]ServerType, operations map[string]OperationDescriptor, creationTypes map[string]bool) error {
 	if ui.Scope != "global" && ui.Scope != "server" && ui.Scope != "create" {
 		return fmt.Errorf("invalid contribution scope")
 	}
@@ -381,7 +350,7 @@ func validateUIContribution(ui UIContribution, entryPoint string, typesByID map[
 	if ui.Icon != "" && !identifier.MatchString(ui.Icon) {
 		return fmt.Errorf("invalid contribution icon")
 	}
-	if err := validateUIServerTypeAndCapabilities(ui, typesByID, bindings); err != nil {
+	if err := validateUIServerTypeAndCapabilities(ui, typesByID); err != nil {
 		return err
 	}
 	if ui.Scope == "create" {
@@ -399,7 +368,7 @@ func validateUIContribution(ui UIContribution, entryPoint string, typesByID map[
 	return validateUIOperations(ui, operations)
 }
 
-func validateUIServerTypeAndCapabilities(ui UIContribution, typesByID map[string]ServerType, bindings map[string]TypeBinding) error {
+func validateUIServerTypeAndCapabilities(ui UIContribution, typesByID map[string]ServerType) error {
 	if ui.TypeID == "" {
 		if len(ui.RequiresCapabilities) != 0 {
 			return fmt.Errorf("capability-bound contribution requires a server type")
@@ -409,28 +378,18 @@ func validateUIServerTypeAndCapabilities(ui UIContribution, typesByID map[string
 	if ui.Scope != "server" && ui.Scope != "create" {
 		return fmt.Errorf("unknown contribution server type")
 	}
-	capabilities, ok := resolveContributionCapabilities(ui.TypeID, typesByID, bindings)
+	serverType, ok := typesByID[ui.TypeID]
 	if !ok {
 		return fmt.Errorf("unknown contribution server type")
 	}
 	required := map[string]bool{}
 	for _, capability := range ui.RequiresCapabilities {
-		if required[capability] || !SupportsCapability(capabilities, capability) {
+		if required[capability] || !SupportsCapability(serverType.Capabilities, capability) {
 			return fmt.Errorf("invalid or unavailable UI capability requirement")
 		}
 		required[capability] = true
 	}
 	return nil
-}
-
-func resolveContributionCapabilities(typeID string, typesByID map[string]ServerType, bindings map[string]TypeBinding) (Capabilities, bool) {
-	if binding, ok := bindings[typeID]; ok {
-		return binding.Capabilities, true
-	}
-	if serverType, ok := typesByID[typeID]; ok {
-		return serverType.Capabilities, true
-	}
-	return Capabilities{}, false
 }
 
 func validateUIResources(ui UIContribution, entryPoint string) error {
