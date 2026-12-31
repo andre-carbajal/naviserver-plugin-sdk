@@ -642,6 +642,11 @@ func ValidateSchema(s Schema) error {
 }
 
 func validateSchemaStructure(s Schema) error {
+	switch s.Section {
+	case "", "gameplay", "performance":
+	default:
+		return fmt.Errorf("unsupported schema section %q", s.Section)
+	}
 	switch s.Type {
 	case "object":
 		for _, p := range s.Properties {

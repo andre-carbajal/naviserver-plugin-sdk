@@ -78,10 +78,12 @@ type Schema struct {
 	Type        string            `json:"type"`
 	Title       string            `json:"title,omitempty"`
 	Description string            `json:"description,omitempty"`
+	Section     string            `json:"section,omitempty"`
 	Properties  map[string]Schema `json:"properties,omitempty"`
 	Required    []string          `json:"required,omitempty"`
 	Items       *Schema           `json:"items,omitempty"`
 	Enum        []any             `json:"enum,omitempty"`
+	EnumLabels  map[string]string `json:"enumLabels,omitempty"`
 	Default     any               `json:"default,omitempty"`
 	Minimum     *float64          `json:"minimum,omitempty"`
 	Maximum     *float64          `json:"maximum,omitempty"`

@@ -389,6 +389,20 @@ func TestManifestRejectsPrivateResourcesAndUndeclaredOperations(t *testing.T) {
 	if ValidateManifest(m) == nil {
 		t.Fatal("empty localized title accepted")
 	}
+	sValid := Schema{
+		Type:       "integer",
+		Section:    "performance",
+		Default:    0,
+		Enum:       []any{0, 8, 21},
+		EnumLabels: map[string]string{"0": "Automatic", "8": "Java 8", "21": "Java 21"},
+	}
+	if err := ValidateSchema(sValid); err != nil {
+		t.Fatalf("valid schema with section and enumLabels rejected: %v", err)
+	}
+	sValid.Section = "unknown"
+	if ValidateSchema(sValid) == nil {
+		t.Fatal("invalid schema section accepted")
+	}
 }
 
 func TestManifestAcceptsPluginConfigurationSchemaAndRejectsNonObject(t *testing.T) {
